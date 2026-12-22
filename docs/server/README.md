@@ -49,6 +49,18 @@ config.network_mode = cHTTPX_NETWORK_DUAL;
 
 With `cHTTPX_NETWORK_DUAL`, both `http://127.0.0.1:8080` and `http://[::1]:8080` reach the same server. IPv4-mapped peer addresses are normalized before they are exposed through `req->client_ip`, so an IPv4 client is reported as `127.0.0.1` rather than `::ffff:127.0.0.1`.
 
+For in-process calls use `cHTTPX_NETWORK_INTERNAL`. This server handles `cHTTPX_Call` and `cHTTPX_CallEx` without a TCP listener or a network worker pool. To restrict a network listener use a numeric IPv4 or IPv6 address. An incompatible address or an attempt to bind or enable TLS on an internal server fails creation.
+
+```c
+chttpx_config_t local = cHTTPX_DefaultConfig();
+local.network_mode = cHTTPX_NETWORK_INTERNAL;
+chttpx_serv_t* jobs = cHTTPX_AppServer(&app, "jobs", &local);
+
+chttpx_config_t admin = cHTTPX_DefaultConfig();
+admin.port = 9090;
+chttpx_serv_t* dashboard = cHTTPX_AppServerBind(&app, "admin", &admin, "127.0.0.1");
+```
+
 ## Custom limits
 
 ```c
@@ -136,11 +148,9 @@ Trigger shutdown from an appropriate control thread for SIGINT/SIGTERM. Avoid co
 
 ## Event-driven runtime and worker pool
 
-Sockets are non-blocking and stay on the server event loop instead of occupying worker threads while waiting for network I/O. Linux uses `epoll`.
+The event loop performs nonblocking socket reads and writes for ordinary HTTP/2 requests. A pool of 32 workers decodes incoming data, runs handlers and serializes bounded batches of response frames. Idle connections and sockets waiting for write readiness release the worker. Only one worker at a time processes a given HTTP/2 session.
 
-A connection is submitted to the internal fixed pool of **32 worker threads** only after the complete HTTP request has been received. Workers execute middleware, routing and the application handler; they do not call `recv()` or `send()`. The serialized response is returned to the event loop and written when the socket is ready.
-
-The worker count is intentionally not part of `chttpx_config_t` and cannot be changed by application code. `max_clients` limits accepted/in-flight connections, not the number of OS threads. Large multipart/chunked upload bodies remain disk-backed while they are received.
+Synchronous handlers, including long-running SSE writers, occupy a worker until they return. The `max_clients` setting limits connections.
 
 ## Thread-safety model
 
@@ -151,4 +161,4 @@ The worker count is intentionally not part of `chttpx_config_t` and cannot be ch
 
 ## HTTP model
 
-Current server behavior is HTTP/2. Cleartext servers use h2c prior knowledge; TLS servers negotiate `h2` with ALPN. Multiple HTTP/2 streams may share one connection, while the public App/router/handler API remains unchanged.
+Cleartext listeners distinguish HTTP/1.1 from HTTP/2 prior knowledge (h2c). TLS listeners negotiate HTTP/2 using ALPN.

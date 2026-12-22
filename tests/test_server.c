@@ -254,7 +254,7 @@ static void exchange_ipv6(uint16_t port, const char* request, char* response, si
 }
 
 /** Sends a real HTTP/1.1 request to verify automatic cleartext fallback. */
-static void exchange_http11(uint16_t port, const char* request, char* response, size_t response_size)
+static void exchange_http11_bytes(uint16_t port, const char* request, size_t length, char* response, size_t response_size)
 {
     chttpx_socket_t socket_fd = socket(AF_INET, SOCK_STREAM, 0);
     assert(socket_fd >= 0);
@@ -264,7 +264,7 @@ static void exchange_http11(uint16_t port, const char* request, char* response, 
     address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     assert(connect(socket_fd, (struct sockaddr*)&address, sizeof(address)) == 0);
-    assert(cHTTPX_SendAll(socket_fd, request, strlen(request)) == cHTTPX_OK);
+    assert(cHTTPX_SendAll(socket_fd, request, length) == cHTTPX_OK);
     shutdown(socket_fd, SHUT_WR);
 
     size_t total = 0;
@@ -278,6 +278,11 @@ static void exchange_http11(uint16_t port, const char* request, char* response, 
 
     response[total] = '\0';
     chttpx_close(socket_fd);
+}
+
+static void exchange_http11(uint16_t port, const char* request, char* response, size_t response_size)
+{
+    exchange_http11_bytes(port, request, strlen(request), response, response_size);
 }
 
 /** Opens a TCP connection left idle to exercise concurrency limits. */
@@ -344,8 +349,11 @@ static void interrupt_upload(uint16_t port)
     for (int i = 0; i < 2; ++i)
     {
         int32_t id = nghttp2_submit_headers(session, NGHTTP2_FLAG_NONE, -1, NULL, headers, CHTTPX_ARRAY_LEN(headers), NULL);
-        assert(id > 0);
+        assert(id > 0 && id < 256);
         flush_frames(fd, session);
+        /* A DATA frame without END_STREAM creates a real partial upload. */
+        const unsigned char partial[] = {0, 0, 3, 0, 0, 0, 0, 0, (unsigned char)id, 1, 0, 2};
+        assert(cHTTPX_SendAll(fd, partial, sizeof(partial)) == cHTTPX_OK);
         if (i)
         {
             assert(nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL) == 0);
@@ -413,10 +421,19 @@ static void template_handler(chttpx_request_t* req, chttpx_response_t* res)
 static void upload_handler(chttpx_request_t* req, chttpx_response_t* res)
 {
     const chttpx_file_t* file = cHTTPX_RequestFile(req);
-    assert(file && file->size == 131072 && req->body_size == file->size);
-    assert(req->body[0] == 42 && req->body[file->size - 1] == 42 && !req->body[file->size]);
+    assert(file && file->size == 131072 && req->content_length == file->size);
+    assert(!req->body && req->body_size == 0 && req->_multipart_stream);
     assert(strlen(cHTTPX_HeaderGet(req, "X-Large")) == 2048);
     *res = cHTTPX_ResFile(200, cHTTPX_CTYPE_OCTET, file->path);
+}
+
+static void multipart_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    assert(!req->body && !req->body_size && req->_multipart_stream);
+    const chttpx_file_t* file = cHTTPX_FormFile(req, "part");
+    assert(file && file->size == 4 && !strcmp(file->original_name, "blob.bin"));
+    assert(!strcmp(cHTTPX_FormValue(req, "name"), "demo"));
+    *res = cHTTPX_ResNoContent();
 }
 
 static void large_transfer(uint16_t port)
@@ -436,6 +453,185 @@ static void large_transfer(uint16_t port)
     assert(response.status == 200 && response.body_size == sizeof(payload));
     assert(!memcmp(response.body, payload, sizeof(payload)));
     cHTTPX_ResponseCleanup(&response);
+    static unsigned char too_large[sizeof(payload) + 1];
+    assert(_chttpx_http2_call(&source, url, NULL, "POST", "/upload", too_large, sizeof(too_large),
+                              cHTTPX_CTYPE_OCTET, &response) == cHTTPX_OK);
+    assert(response.status == 413);
+    cHTTPX_ResponseCleanup(&response);
+    static const char multipart[] =
+        "--abc\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\ndemo\r\n"
+        "--abc\r\nContent-Disposition: form-data; name=\"part\"; filename=\"blob.bin\"\r\n"
+        "Content-Type: application/octet-stream\r\n\r\na\0\xffz\r\n--abc--\r\n";
+    assert(_chttpx_http2_call(&source, url, NULL, "POST", "/multipart", multipart, sizeof(multipart) - 1,
+                              "multipart/form-data; boundary=abc", &response) == cHTTPX_OK);
+    assert(response.status == 204);
+    cHTTPX_ResponseCleanup(&response);
+}
+
+static void metadata_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    assert(!cHTTPX_HeaderGet(req, "Authorization") && !cHTTPX_HeaderGet(req, "Proxy-Authorization"));
+    assert(!cHTTPX_HeaderGet(req, "Cookie") && !cHTTPX_CookieGet(req, "sid"));
+    assert(!cHTTPX_HeaderGet(req, "X-Custom"));
+    assert(!strcmp(cHTTPX_HeaderGet(req, "Accept"), "application/json"));
+    assert(!strcmp(cHTTPX_HeaderGet(req, "Accept-Language"), "ru"));
+    assert(!strcmp(cHTTPX_HeaderGet(req, "X-Request-ID"), "metadata-test"));
+    *res = cHTTPX_ResNoContent();
+}
+
+static void offline_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    assert(req->body_size == 4 && !memcmp(req->body, "abcd", 4));
+    *res = cHTTPX_ResNoContent();
+}
+
+static void test_calls(chttpx_serv_t* server, chttpx_serv_t* offline)
+{
+    assert(offline->server_fd == -1 && !offline->port && !offline->runtime_state && !offline->listening);
+    chttpx_request_t* source = calloc(1, sizeof(*source));
+    assert(source);
+    source->_server = server;
+    chttpx_response_t res = {0};
+    chttpx_call_options_t options = {.body = "abcde", .body_size = 4, .content_type = "text/plain"};
+    assert(cHTTPX_CallEx(source, "offline", "POST", "/check", &options, &res) == cHTTPX_OK);
+    assert(res.status == 204);
+    cHTTPX_ResponseCleanup(&res);
+    options.body_size = 5;
+    assert(cHTTPX_CallEx(source, "offline", "POST", "/check", &options, &res) == cHTTPX_ERR_LIMIT);
+    options.body_size = 4;
+    options.content_type = cHTTPX_CTYPE_OCTET;
+    assert(cHTTPX_CallEx(source, "offline", "POST", "/check", &options, &res) == cHTTPX_ERR_LIMIT);
+
+    strcpy(source->language, "ru");
+    strcpy(source->request_id, "metadata-test");
+    assert(cHTTPX_HeaderSet(source, "AUTHORIZATION", "test") == 0);
+    assert(cHTTPX_HeaderSet(source, "Proxy-Authorization", "test") == 0);
+    assert(cHTTPX_HeaderSet(source, "Cookie", "sid=example") == 0);
+    assert(cHTTPX_HeaderSet(source, "X-Custom", "private") == 0);
+    assert(cHTTPX_HeaderSet(source, "Accept", "application/json") == 0);
+    assert(cHTTPX_Call(source, "remote-payments", "GET", "/metadata", &res) == cHTTPX_OK);
+    assert(res.status == 204);
+    cHTTPX_ResponseCleanup(&res);
+    cHTTPX_RequestCleanup(source);
+    free(source);
+}
+
+static void blob_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    const chttpx_file_t* file = cHTTPX_RequestFile(req);
+    assert(file && file->size == 4 && req->content_length == 4 && !req->body);
+    FILE* f = fopen(file->path, "rb");
+    unsigned char bytes[4];
+    assert(f && fread(bytes, 1, 4, f) == 4 && fgetc(f) == EOF);
+    assert(!memcmp(bytes, "a\0\xffz", 4));
+    fclose(f);
+    *res = cHTTPX_ResNoContent();
+}
+
+static void forward_blob(chttpx_request_t* req, chttpx_response_t* res)
+{
+    assert(cHTTPX_RequestFile(req) && !req->body);
+    assert(cHTTPX_Call(req, "remote-payments", "POST", "/blob", res) == cHTTPX_OK);
+}
+
+static void test_binary_uploads(uint16_t port)
+{
+    static const char fixed[] = "POST /blob HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                                "Content-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\na\0\xffz";
+    static const char chunked[] = "POST /forward HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                                  "Transfer-Encoding: chunked\r\n\r\n2\r\na\0\r\n2\r\n\xffz\r\n0\r\n\r\n";
+    char response[1024];
+    exchange_http11_bytes(port, fixed, sizeof(fixed) - 1, response, sizeof(response));
+    assert(strstr(response, "HTTP/1.1 204"));
+    exchange_http11_bytes(port, chunked, sizeof(chunked) - 1, response, sizeof(response));
+    assert(strstr(response, "HTTP/1.1 204"));
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u", port);
+    chttpx_request_t source = {0};
+    chttpx_response_t res = {0};
+    assert(_chttpx_http2_call(&source, url, NULL, "POST", "/forward", "a\0\xffz", 4,
+                              cHTTPX_CTYPE_OCTET, &res) == cHTTPX_OK);
+    assert(res.status == 204);
+    cHTTPX_ResponseCleanup(&res);
+}
+
+static int websocket_opens;
+
+static chttpx_middleware_result_t require_cookie(chttpx_request_t* req, chttpx_response_t* res)
+{
+    if (strcmp(req->method, "CONNECT") || cHTTPX_CookieGet(req, "sid"))
+        return next;
+    *res = cHTTPX_ResError(401, "missing cookie");
+    return out;
+}
+
+static chttpx_middleware_result_t require_room(chttpx_request_t* req, chttpx_response_t* res)
+{
+    (void)res;
+    const char* room = cHTTPX_Query(req, "room");
+    return room && !strcmp(room, "public") ? next : out;
+}
+
+static void mark_open(chttpx_wsocket_t* ws)
+{
+    assert(ws);
+    __atomic_add_fetch(&websocket_opens, 1, __ATOMIC_RELAXED);
+}
+
+static int read_status(nghttp2_session* session, const nghttp2_frame* frame, const uint8_t* name,
+                       size_t namelen, const uint8_t* value, size_t valuelen, uint8_t flags, void* context)
+{
+    (void)session;
+    (void)frame;
+    (void)flags;
+    if (namelen == 7 && !memcmp(name, ":status", 7) && valuelen == 3)
+        *(int*)context = (value[0] - '0') * 100 + (value[1] - '0') * 10 + value[2] - '0';
+    return 0;
+}
+
+static void receive_frames(int fd, nghttp2_session* session)
+{
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    assert(poll(&ready, 1, 2000) == 1);
+    uint8_t buffer[4096];
+    ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+    assert(n > 0 && nghttp2_session_mem_recv(session, buffer, (size_t)n) == n);
+    flush_frames(fd, session);
+}
+
+static void test_upgrade(uint16_t port, bool cookie, const char* path, int expected)
+{
+    int fd = open_idle_connection(port);
+    nghttp2_session_callbacks* callbacks;
+    nghttp2_session* session;
+    int status = 0;
+    assert(nghttp2_session_callbacks_new(&callbacks) == 0);
+    nghttp2_session_callbacks_set_on_header_callback(callbacks, read_status);
+    assert(nghttp2_session_client_new(&session, callbacks, &status) == 0);
+    nghttp2_session_callbacks_del(callbacks);
+    assert(nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, NULL, 0) == 0);
+    flush_frames(fd, session);
+    while (!nghttp2_session_get_remote_settings(session, NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL))
+        receive_frames(fd, session);
+#define WS_FIELD(k, v) {(uint8_t*)(k), (uint8_t*)(v), sizeof(k) - 1, strlen(v), NGHTTP2_NV_FLAG_NONE}
+    nghttp2_nv headers[] = {
+        WS_FIELD(":method", "CONNECT"), WS_FIELD(":protocol", "websocket"),
+        WS_FIELD(":scheme", "http"), WS_FIELD(":authority", "localhost"),
+        WS_FIELD(":path", path), WS_FIELD("sec-websocket-version", "13"), WS_FIELD("cookie", "sid=test"),
+    };
+#undef WS_FIELD
+    int32_t id = nghttp2_submit_headers(session, NGHTTP2_FLAG_NONE, -1, NULL, headers,
+                                        CHTTPX_ARRAY_LEN(headers) - (cookie ? 0 : 1), NULL);
+    assert(id > 0);
+    flush_frames(fd, session);
+    while (!status)
+        receive_frames(fd, session);
+    assert(status == expected);
+    assert(__atomic_load_n(&websocket_opens, __ATOMIC_RELAXED) == (expected == 200 ? 1 : 0));
+    assert(nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL) == 0);
+    flush_frames(fd, session);
+    nghttp2_session_del(session);
+    chttpx_close(fd);
 }
 
 /** Multi-server App integration: CORS, Call, remote proxies, and limits. */
@@ -464,6 +660,8 @@ int main(void)
     assert(cHTTPX_Post(&remote_router, "/process", internal_handler));
     assert(cHTTPX_Post(&remote_router, "/error", remote_error_handler));
     assert(cHTTPX_Get(&remote_router, "/echo", echo_handler));
+    assert(cHTTPX_Get(&remote_router, "/metadata", metadata_handler));
+    assert(cHTTPX_Post(&remote_router, "/blob", blob_handler));
 
     assert(cHTTPX_AppStart(&remote_app) == cHTTPX_OK);
     wait_until_listening(remote_server);
@@ -479,6 +677,7 @@ int main(void)
     chttpx_config_t public_config = cHTTPX_DefaultConfig();
     public_config.port = 0;
     public_config.max_body_size = 32;
+    public_config.max_upload_size = 131072;
     public_config.languages = languages;
     public_config.languages_count = CHTTPX_ARRAY_LEN(languages);
     public_config.default_language = fallback;
@@ -490,9 +689,23 @@ int main(void)
     chttpx_config_t internal_config = cHTTPX_DefaultConfig();
     internal_config.port = 0;
 
-    chttpx_serv_t* internal_api = cHTTPX_AppServer(&app, "internal", &internal_config);
+    assert(!cHTTPX_AppServerBind(&app, "bad", &internal_config, "invalid-address"));
+    chttpx_serv_t* internal_api = cHTTPX_AppServerBind(&app, "internal", &internal_config, "127.0.0.1");
     assert(internal_api);
     internal_port = internal_api->port;
+    struct sockaddr_in bound;
+    socklen_t len = sizeof(bound);
+    assert(getsockname(internal_api->server_fd, (struct sockaddr*)&bound, &len) == 0);
+    assert(bound.sin_family == AF_INET && bound.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+
+    internal_config.network_mode = cHTTPX_NETWORK_INTERNAL;
+    internal_config.max_body_size = 4;
+    internal_config.max_upload_size = 3;
+    assert(!cHTTPX_AppServerBind(&app, "invalid", &internal_config, "127.0.0.1"));
+    chttpx_serv_t* offline = cHTTPX_AppServer(&app, "offline", &internal_config);
+    assert(offline);
+    chttpx_router_t offline_router = cHTTPX_RoutePathPrefix(offline, "");
+    assert(cHTTPX_Post(&offline_router, "/check", offline_handler));
 
     strcpy(language_ru, "xx");
     strcpy(fallback, "xx");
@@ -516,6 +729,13 @@ int main(void)
     assert(cHTTPX_Get(&public_router, "/literal/{id}", template_handler));
     assert(cHTTPX_Get(&public_router, "/literal/fixed", template_handler));
     assert(cHTTPX_Post(&public_router, "/upload", upload_handler));
+    assert(cHTTPX_Post(&public_router, "/multipart", multipart_handler));
+    assert(cHTTPX_Post(&public_router, "/blob", blob_handler));
+    assert(cHTTPX_Post(&public_router, "/forward", forward_blob));
+    cHTTPX_MiddlewareUse(public_api, require_cookie);
+    chttpx_router_t ws_router = cHTTPX_RoutePathPrefix(public_api, "");
+    assert(cHTTPX_RouterUse(&ws_router, require_room) == cHTTPX_OK);
+    cHTTPX_WSocketRegisterRoute(&ws_router, "/chat", mark_open);
 
     chttpx_router_t internal_router = cHTTPX_RoutePathPrefix(internal_api, "");
     assert(cHTTPX_Post(&internal_router, "/process", internal_handler));
@@ -659,6 +879,11 @@ int main(void)
     assert(cHTTPX_ServerMetrics(remote_server, &remote_metrics) == cHTTPX_OK);
     assert(remote_metrics.requests_total == 2);
     assert(remote_metrics.connections_accepted_total == 1);
+    test_calls(public_api, offline);
+    test_binary_uploads(public_port);
+    test_upgrade(public_port, false, "/chat?room=public", 401);
+    test_upgrade(public_port, true, "/chat?room=private", 403);
+    test_upgrade(public_port, true, "/chat?room=public", 200);
 
     exchange(public_port, "GET /ordered/fixed?key=one+two&key=no&a%3Db=x%26y&ignored&empty= HTTP/2\r\nHost: localhost\r\n\r\n",
              response, sizeof(response));

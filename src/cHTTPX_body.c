@@ -21,6 +21,7 @@
  */
 
 #include "cHTTPX_body.h"
+#include "cHTTPX_internal.h"
 
 #include "cHTTPX_utils.h"
 #include "cHTTPX_headers.h"
@@ -124,26 +125,6 @@ static int parse_request_framing(chttpx_request_t* req, size_t* content_length, 
     *content_length = has_content_length ? parsed_length : 0;
     *chunked = has_transfer_encoding;
     return 1;
-}
-
-/**
- * Content type matches.
- *
- * @param value Parameter `value`.
- * @param expected Parameter `expected`.
- * @return Non-zero on success, 0 on failure, or a negative error code.
- */
-static int content_type_matches(const char* value, const char* expected)
-{
-    if (!value || !expected)
-        return 0;
-
-    size_t expected_size = strlen(expected);
-    if (strncasecmp(value, expected, expected_size) != 0)
-        return 0;
-
-    char suffix = value[expected_size];
-    return suffix == '\0' || suffix == ';' || suffix == ' ' || suffix == '\t';
 }
 
 /**
@@ -442,7 +423,7 @@ fail:
 }
 
 /**
- * Spool multipart body.
+ * Spool a fixed-length binary or multipart upload.
  *
  * @param req Current HTTP request.
  * @param client_fd Parameter `client_fd`.
@@ -450,7 +431,7 @@ fail:
  * @param initial_size Parameter `initial_size`.
  * @return Non-zero on success, 0 on failure, or a negative error code.
  */
-static int spool_multipart_body(chttpx_request_t* req, chttpx_socket_t client_fd, const unsigned char* initial, size_t initial_size)
+static int spool_upload_body(chttpx_request_t* req, chttpx_socket_t client_fd, const unsigned char* initial, size_t initial_size)
 {
     FILE* spool = tmpfile();
     if (!spool)
@@ -536,10 +517,7 @@ void _parse_req_body(chttpx_request_t* req, chttpx_socket_t client_fd, char* buf
     }
     req->content_length = content_length;
 
-    bool multipart_body = content_type_matches(req->content_type, cHTTPX_CTYPE_MULTI);
-    bool memory_body = content_type_matches(req->content_type, cHTTPX_CTYPE_JSON) ||
-                       content_type_matches(req->content_type, cHTTPX_CTYPE_FORM) ||
-                       strncasecmp(req->content_type, "text/", 5) == 0;
+    bool memory_body = _chttpx_memory_body(req->content_type);
 
     const char* body_start = chttpx_memmem(buffer, buffer_len, "\r\n\r\n", 4);
     if (!body_start)
@@ -571,23 +549,16 @@ void _parse_req_body(chttpx_request_t* req, chttpx_socket_t client_fd, char* buf
         return;
     }
 
-    size_t limit = multipart_body ? server->max_upload_size : (memory_body ? server->max_body_size : server->max_upload_size);
+    size_t limit = memory_body ? server->max_body_size : server->max_upload_size;
     if (req->content_length > limit)
     {
         req->_parse_status = cHTTPX_StatusPayloadTooLarge;
         return;
     }
 
-    if (multipart_body)
-    {
-        spool_multipart_body(req, client_fd, (const unsigned char*)body_start, body_in_buffer);
-        return;
-    }
-
     if (!memory_body)
     {
-        req->body = NULL;
-        req->body_size = 0;
+        spool_upload_body(req, client_fd, (const unsigned char*)body_start, body_in_buffer);
         return;
     }
 

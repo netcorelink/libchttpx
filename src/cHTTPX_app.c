@@ -6,6 +6,7 @@
 
 #include "cHTTPX_internal.h"
 #include "cHTTPX_app.h"
+#include "cHTTPX_runtime.h"
 
 #include "cHTTPX_cookies.h"
 #include "cHTTPX_headers.h"
@@ -184,7 +185,7 @@ int cHTTPX_AppInit(chttpx_app_t* app)
  * @param config Server listen and resource limit configuration.
  * @return Initialized server registered with the app, or NULL on failure.
  */
-chttpx_serv_t* cHTTPX_AppServer(chttpx_app_t* app, const char* name, const chttpx_config_t* config)
+static chttpx_serv_t* app_server(chttpx_app_t* app, const char* name, const chttpx_config_t* config, const char* address)
 {
     if (!app || !app->_initialized || app->_started || !name || !*name || !config)
         return NULL;
@@ -199,7 +200,7 @@ chttpx_serv_t* cHTTPX_AppServer(chttpx_app_t* app, const char* name, const chttp
     if (!server)
         return NULL;
 
-    int result = _chttpx_server_init(server, app, name, config);
+    int result = _chttpx_server_init_at(server, app, name, config, address);
     if (result != cHTTPX_OK)
     {
         free(server);
@@ -209,6 +210,16 @@ chttpx_serv_t* cHTTPX_AppServer(chttpx_app_t* app, const char* name, const chttp
     chttpx_app_server_t* item = &app_servers(app)[app->_servers_count++];
     item->server = server;
     return server;
+}
+
+chttpx_serv_t* cHTTPX_AppServer(chttpx_app_t* app, const char* name, const chttpx_config_t* config)
+{
+    return app_server(app, name, config, NULL);
+}
+
+chttpx_serv_t* cHTTPX_AppServerBind(chttpx_app_t* app, const char* name, const chttpx_config_t* config, const char* address)
+{
+    return address && *address ? app_server(app, name, config, address) : NULL;
 }
 
 /**
@@ -313,6 +324,26 @@ static void* app_listener(void* arg)
     return NULL;
 }
 
+/* A listener may be serving a local call to an earlier server. Drain all
+ * listeners before releasing any routes or metrics, even on partial start. */
+static void stop_listeners(chttpx_app_server_t* items, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (!items[i].thread_started)
+            continue;
+        __atomic_store_n(&items[i].server->shutdown_requested, true, __ATOMIC_RELEASE);
+        _chttpx_runtime_request_stop(items[i].server);
+    }
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (!items[i].thread_started)
+            continue;
+        _thread_join(items[i].thread);
+        items[i].thread_started = false;
+    }
+}
+
 /**
  * Start listener threads for all registered servers.
  *
@@ -333,23 +364,12 @@ int cHTTPX_AppStart(chttpx_app_t* app)
 
     for (size_t i = 0; i < app->_servers_count; i++)
     {
-        if (!items[i].server)
+        if (!items[i].server || items[i].server->network_mode == cHTTPX_NETWORK_INTERNAL)
             continue;
 
         if (_thread_create(&items[i].thread, app_listener, items[i].server) != 0)
         {
-            for (size_t j = 0; j < i; j++)
-                if (items[j].server)
-                    _chttpx_server_shutdown(items[j].server);
-
-            for (size_t j = 0; j < i; j++)
-            {
-                if (!items[j].thread_started)
-                    continue;
-                _thread_join(items[j].thread);
-                items[j].thread_started = false;
-            }
-
+            stop_listeners(items, i);
             return cHTTPX_ERR_IO;
         }
 
@@ -413,22 +433,12 @@ void cHTTPX_AppShutdown(chttpx_app_t* app)
 
     chttpx_app_server_t* items = app_servers(app);
 
-    for (size_t i = 0; i < app->_servers_count; i++)
-    {
-        if (items[i].server)
-            _chttpx_server_shutdown(items[i].server);
-    }
+    stop_listeners(items, app->_servers_count);
 
-    for (size_t i = 0; i < app->_servers_count; i++)
+    for (size_t i = 0; i < app->_servers_count; ++i)
     {
-        if (items[i].thread_started)
-        {
-            _thread_join(items[i].thread);
-            items[i].thread_started = false;
-        }
-
+        _chttpx_server_shutdown(items[i].server);
         free(items[i].server);
-        items[i].server = NULL;
     }
 
     free(app->_servers);
@@ -488,11 +498,18 @@ static int stabilize_response(chttpx_response_t* res)
 }
 
 static int local_call(chttpx_request_t* source, chttpx_serv_t* target, const char* method, const char* path, const void* body,
-                      size_t body_size, const char* content_type, chttpx_response_t* res)
+                      size_t body_size, const char* content_type, FILE* upload, chttpx_response_t* res)
 {
-    if (!source || !target || !target->initialized || !method || !path || !res || (body_size && !body))
+    if (!source || !target || !target->initialized || !method || !path || !res || (body_size && !body && !upload))
         return cHTTPX_ERR_INVALID_ARGUMENT;
 
+    const char* type = content_type && *content_type ? content_type :
+                       (source->content_type[0] ? source->content_type : cHTTPX_CTYPE_JSON);
+    /* A local call copies the entire input. Enforce the memory ceiling even
+     * for binary data, as well as the upload ceiling for file types. */
+    if (body_size == SIZE_MAX || body_size > target->max_body_size ||
+        (!_chttpx_memory_body(type) && body_size > target->max_upload_size))
+        return cHTTPX_ERR_LIMIT;
     if (__atomic_load_n(&target->current_clients, __ATOMIC_SEQ_CST) >= target->max_clients)
         return cHTTPX_ERR_LIMIT;
 
@@ -517,14 +534,22 @@ static int local_call(chttpx_request_t* source, chttpx_serv_t* target, const cha
             return cHTTPX_ERR_MEMORY;
         }
 
-        memcpy(internal.body, body, body_size);
+        if (upload)
+        {
+            if (fseek(upload, 0, SEEK_SET) != 0 || fread(internal.body, 1, body_size, upload) != body_size)
+            {
+                free_internal_request(&internal);
+                return cHTTPX_ERR_IO;
+            }
+        }
+        else
+            memcpy(internal.body, body, body_size);
         internal.body[body_size] = '\0';
         internal.body_size = body_size;
         internal.content_length = body_size;
     }
 
-    snprintf(internal.content_type, sizeof(internal.content_type), "%s",
-             content_type && *content_type ? content_type : (source->content_type[0] ? source->content_type : cHTTPX_CTYPE_JSON));
+    snprintf(internal.content_type, sizeof(internal.content_type), "%s", type);
     snprintf(internal.request_id, sizeof(internal.request_id), "%s", source->request_id);
     snprintf(internal.language, sizeof(internal.language), "%s", source->language);
     snprintf(internal.client_ip, sizeof(internal.client_ip), "%s", source->client_ip);
@@ -564,7 +589,12 @@ static int local_call(chttpx_request_t* source, chttpx_serv_t* target, const cha
         return cHTTPX_ERR_PROTOCOL;
     }
 
-    __atomic_fetch_add(&target->current_clients, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_fetch_add(&target->current_clients, 1, __ATOMIC_SEQ_CST) >= target->max_clients)
+    {
+        __atomic_fetch_sub(&target->current_clients, 1, __ATOMIC_SEQ_CST);
+        free_internal_request(&internal);
+        return cHTTPX_ERR_LIMIT;
+    }
     int result = _chttpx_dispatch(target, &internal, res);
     __atomic_fetch_sub(&target->current_clients, 1, __ATOMIC_SEQ_CST);
 
@@ -589,22 +619,22 @@ static void log_remote_tls_error(chttpx_request_t* source, const char* message)
 }
 
 static int remote_call(chttpx_request_t* source, chttpx_app_remote_t* target, const char* method, const char* path, const void* body,
-                       size_t body_size, const char* content_type, chttpx_response_t* res)
+                       size_t body_size, const char* content_type, FILE* upload, chttpx_response_t* res)
 {
     if (!source || !target)
         return cHTTPX_ERR_INVALID_ARGUMENT;
 
-    int result = _chttpx_http2_call_cached(&target->idle, source, target->base_url, &target->tls, method, path, body, body_size, content_type, res);
+    int result = _chttpx_http2_call_cached(&target->idle, source, target->base_url, &target->tls, method, path, body, body_size, content_type, upload, res);
     if (result == cHTTPX_ERR_TLS)
         log_remote_tls_error(source, "remote HTTP/2 TLS handshake, ALPN, or certificate verification failed");
     return result;
 }
 
-int cHTTPX_CallEx(chttpx_request_t* source, const char* server_name, const char* method, const char* path,
-                  const chttpx_call_options_t* options, chttpx_response_t* res)
+static int app_call(chttpx_request_t* source, const char* server_name, const char* method, const char* path,
+                    const chttpx_call_options_t* options, FILE* upload, chttpx_response_t* res)
 {
     if (!source || !source->_server || !source->_server->app || !server_name || !*server_name || !method || !path || !options || !res ||
-        (options->body_size && !options->body))
+        (options->body_size && !options->body && !upload))
         return cHTTPX_ERR_INVALID_ARGUMENT;
 
     const void* body = options->body;
@@ -615,13 +645,19 @@ int cHTTPX_CallEx(chttpx_request_t* source, const char* server_name, const char*
 
     chttpx_serv_t* local = find_server(app, server_name);
     if (local)
-        return local_call(source, local, method, path, body, body_size, content_type, res);
+        return local_call(source, local, method, path, body, body_size, content_type, upload, res);
 
     chttpx_app_remote_t* remote = find_remote(app, server_name);
     if (remote)
-        return remote_call(source, remote, method, path, body, body_size, content_type, res);
+        return remote_call(source, remote, method, path, body, body_size, content_type, upload, res);
 
     return cHTTPX_ERR_NOT_FOUND;
+}
+
+int cHTTPX_CallEx(chttpx_request_t* source, const char* server_name, const char* method, const char* path,
+                  const chttpx_call_options_t* options, chttpx_response_t* res)
+{
+    return app_call(source, server_name, method, path, options, NULL, res);
 }
 
 /**
@@ -639,11 +675,12 @@ int cHTTPX_Call(chttpx_request_t* req, const char* server_name, const char* meth
     if (!req)
         return cHTTPX_ERR_INVALID_ARGUMENT;
 
+    FILE* upload = req->body ? NULL : req->_multipart_stream;
     chttpx_call_options_t options = {
         .body = req->body,
-        .body_size = req->body_size,
+        .body_size = upload ? req->content_length : req->body_size,
         .content_type = req->content_type[0] ? req->content_type : cHTTPX_CTYPE_JSON,
     };
 
-    return cHTTPX_CallEx(req, server_name, method, path, &options, res);
+    return app_call(req, server_name, method, path, &options, upload, res);
 }

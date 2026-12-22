@@ -90,7 +90,8 @@ typedef void (*chttpx_wsocket_close_handler_t)(chttpx_wsocket_t* wsocket, uint16
 typedef void (*chttpx_wsocket_route_t)(chttpx_wsocket_t* wsocket);
 
 /**
- * Register a WebSocket route on a router path prefix.
+ * Register a WebSocket route on a router path prefix. Register router
+ * middleware first. Server and router checks run before CONNECT succeeds.
  *
  * @param router Target router.
  * @param path Path relative to the router prefix.
@@ -210,6 +211,11 @@ typedef int (*chttpx_wsocket_transport_send_fn)(void* context, const unsigned ch
  * @return Matching route handler, or NULL when none is registered.
  */
 chttpx_wsocket_route_t _chttpx_websocket_find_route(chttpx_serv_t* server, const char* path);
+
+#if defined(__GNUC__)
+__attribute__((visibility("hidden")))
+#endif
+int _chttpx_ws_authorize(chttpx_request_t* req, chttpx_response_t* res, chttpx_wsocket_route_t* handler);
 
 /**
  * Allocate a WebSocket handle bound to an HTTP/2 transport send callback.

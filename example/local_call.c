@@ -16,7 +16,7 @@ static void public_proxy(chttpx_request_t* req, chttpx_response_t* res)
         *res = cHTTPX_ResError(cHTTPX_StatusBadGateway, "internal call failed");
 }
 
-/** Two App servers: public (8080) forwards to internal (9090) without TCP. */
+/** Two App servers: public (8080) forwards to an internal server without a listener. */
 int main(void)
 {
     chttpx_app_t app;
@@ -27,7 +27,7 @@ int main(void)
     public_config.port = 8080;
 
     chttpx_config_t internal_config = cHTTPX_DefaultConfig();
-    internal_config.port = 9090;
+    internal_config.network_mode = cHTTPX_NETWORK_INTERNAL;
 
     chttpx_serv_t* public_server = cHTTPX_AppServer(&app, "public", &public_config);
     chttpx_serv_t* internal_server = cHTTPX_AppServer(&app, "internal", &internal_config);

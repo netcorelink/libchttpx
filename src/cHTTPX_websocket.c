@@ -9,6 +9,7 @@
  */
 
 #include "cHTTPX_websocket.h"
+#include "cHTTPX_internal.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -22,6 +23,7 @@ typedef struct chttpx_wsocket_route_entry
 {
     char* path;
     chttpx_wsocket_route_t handler;
+    chttpx_middleware_stack_t middleware;
     struct chttpx_wsocket_route_entry* next;
 } chttpx_wsocket_route_entry_t;
 
@@ -411,6 +413,15 @@ static int websocket_process_frame(chttpx_wsocket_t* wsocket, bool fin, int opco
     return cHTTPX_OK;
 }
 
+static void set_ws_route(chttpx_wsocket_route_entry_t* entry, const chttpx_router_t* router, chttpx_wsocket_route_t handler)
+{
+    entry->handler = handler;
+    entry->middleware.middleware_count = router->middleware_count;
+    entry->middleware.after_middleware_count = router->after_middleware_count;
+    memcpy(entry->middleware.middlewares, router->middlewares, router->middleware_count * sizeof(chttpx_middleware_t));
+    memcpy(entry->middleware.after_middlewares, router->after_middlewares, router->after_middleware_count * sizeof(chttpx_middleware_t));
+}
+
 /**
  * Register a WebSocket route on a router path prefix.
  *
@@ -420,7 +431,8 @@ static int websocket_process_frame(chttpx_wsocket_t* wsocket, bool fin, int opco
  */
 void cHTTPX_WSocketRegisterRoute(chttpx_router_t* router, const char* path, chttpx_wsocket_route_t handler)
 {
-    if (!router || !router->serv || !router->serv->initialized || !path || !handler)
+    if (!router || !router->serv || !router->serv->initialized || !path || !handler ||
+        router->middleware_count > MAX_MIDDLEWARES || router->after_middleware_count > MAX_MIDDLEWARES)
         return;
 
     char full_path[CHTTPX_MAX_PATH];
@@ -441,7 +453,7 @@ void cHTTPX_WSocketRegisterRoute(chttpx_router_t* router, const char* path, chtt
     {
         if (strcmp(current->path, full_path) == 0)
         {
-            current->handler = handler;
+            set_ws_route(current, router, handler);
             return;
         }
     }
@@ -455,7 +467,7 @@ void cHTTPX_WSocketRegisterRoute(chttpx_router_t* router, const char* path, chtt
         free(entry);
         return;
     }
-    entry->handler = handler;
+    set_ws_route(entry, router, handler);
     entry->next = state->routes;
     state->routes = entry;
 }
@@ -467,7 +479,7 @@ void cHTTPX_WSocketRegisterRoute(chttpx_router_t* router, const char* path, chtt
  * @param path Request path, optionally with a query string.
  * @return Matching route handler, or NULL when none is registered.
  */
-chttpx_wsocket_route_t _chttpx_websocket_find_route(chttpx_serv_t* server, const char* path)
+static chttpx_wsocket_route_entry_t* ws_route(chttpx_serv_t* server, const char* path)
 {
     chttpx_wsocket_server_state_t* state = server ? server->websocket_state : NULL;
     if (!state || !path)
@@ -478,9 +490,52 @@ chttpx_wsocket_route_t _chttpx_websocket_find_route(chttpx_serv_t* server, const
     {
         size_t registered_len = strlen(current->path);
         if (registered_len == path_len && memcmp(current->path, path, path_len) == 0)
-            return current->handler;
+            return current;
     }
     return NULL;
+}
+
+chttpx_wsocket_route_t _chttpx_websocket_find_route(chttpx_serv_t* server, const char* path)
+{
+    chttpx_wsocket_route_entry_t* route = ws_route(server, path);
+    return route ? route->handler : NULL;
+}
+
+/* Complete handshake middleware before committing a successful CONNECT. */
+int _chttpx_ws_authorize(chttpx_request_t* req, chttpx_response_t* res, chttpx_wsocket_route_t* handler)
+{
+    chttpx_serv_t* server = req->_server;
+    chttpx_wsocket_route_entry_t* route = ws_route(server, req->path);
+    if (!route)
+    {
+        res->status = 404;
+        return 0;
+    }
+    const chttpx_middleware_stack_t* stacks[] = {&server->middleware, &route->middleware};
+    bool allowed = true;
+    for (size_t s = 0; s < 2 && allowed; ++s)
+        for (size_t i = 0; i < stacks[s]->middleware_count; ++i)
+            if (!stacks[s]->middlewares[i](req, res))
+            {
+                allowed = false;
+                break;
+            }
+    if (allowed && !res->status)
+        res->status = 200;
+    if (!allowed && res->status < 400)
+        res->status = 403;
+    for (size_t s = 2; s > 0; --s)
+        for (size_t i = stacks[s - 1]->after_middleware_count; i > 0; --i)
+            stacks[s - 1]->after_middlewares[i - 1](req, res);
+
+    if (!allowed || res->status != 200)
+    {
+        if (res->status < 400 || res->status > 599)
+            res->status = 403;
+        return 0;
+    }
+    *handler = route->handler;
+    return 1;
 }
 
 /**

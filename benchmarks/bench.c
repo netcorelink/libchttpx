@@ -119,7 +119,7 @@ static void core(const char *label,int nroutes,chttpx_handler_t handler,const ch
 static void check_headers(void){
     chttpx_h2_stream_t *stream=calloc(1,sizeof(*stream));
     assert(stream);
-    strcpy(stream->method,"GET"); strcpy(stream->path,"/"); strcpy(stream->authority,"localhost");
+    strcpy(stream->method,"CONNECT"); strcpy(stream->path,"/"); strcpy(stream->authority,"localhost");
     char field[32], value[3001]; memset(value,'a',3000); value[3000]=0;
     for(int i=0;i<5;i++){
         snprintf(field,sizeof(field),"x-field-%d",i);

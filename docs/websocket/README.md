@@ -2,7 +2,7 @@
 
 libchttpx supports WebSocket over HTTP/2 using the Extended CONNECT mechanism from RFC 8441. The server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`, accepts `:method = CONNECT` with `:protocol = websocket`, and then carries normal RFC 6455 WebSocket frames inside HTTP/2 DATA frames.
 
-There is intentionally no HTTP/1.1 `Upgrade: websocket` fallback in the HTTP/2-only server.
+WebSocket requires HTTP/2. Before returning `200` the server parses query parameters and cookies and runs server and router middleware. For a protected route, register authorization with `cHTTPX_RouterUse` **before** `cHTTPX_WSocketRegisterRoute`. The check must handle `CONNECT`. Returning `out` rejects the handshake with the supplied error status or `403` by default. Routes without access checks remain public.
 
 ## Server route
 

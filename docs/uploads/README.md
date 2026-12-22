@@ -122,7 +122,9 @@ cHTTPX_MimeIsVideo(mime);
 cHTTPX_MimeIsAudio(mime);
 ```
 
-## Large multipart bodies
+## Streaming uploads
+
+For HTTP/1.1 and HTTP/2 the server writes binary data to a temporary file from the first chunk. On these requests `req->body == NULL`, `req->body_size == 0` and `req->content_length` holds the actual body length. Use `cHTTPX_RequestFile` for binary data, `cHTTPX_FormFile` for a multipart field or `cHTTPX_OnBodyChunk` to read the first file in chunks. When forwarding the request with `cHTTPX_Call` to a remote service, the library reads the original body from disk in chunks.
 
 Multipart bodies are spooled to disk while being received, then parsed into bounded text values and request-owned temporary files. Large multipart uploads therefore do not require a RAM buffer equal to the complete upload.
 

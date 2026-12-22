@@ -28,7 +28,7 @@ int main(void)
     admin_config.port = 9090;
 
     chttpx_serv_t* public_server = cHTTPX_AppServer(&app, "public", &public_config);
-    chttpx_serv_t* admin_server = cHTTPX_AppServer(&app, "admin", &admin_config);
+    chttpx_serv_t* admin_server = cHTTPX_AppServerBind(&app, "admin", &admin_config, "127.0.0.1");
 
     if (!public_server || !admin_server)
     {

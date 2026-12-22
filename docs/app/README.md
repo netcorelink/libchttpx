@@ -13,7 +13,7 @@ if (cHTTPX_AppInit(&app) != cHTTPX_OK)
 
 ## Add local servers
 
-Each server has its own config, routes, middleware, CORS state, logger, limits, and listener.
+Each server has separate routes, middleware and limits. In this example the admin listener is available only on the local machine.
 
 ```c
 chttpx_config_t public_config = cHTTPX_DefaultConfig();
@@ -26,7 +26,7 @@ chttpx_serv_t* public_server =
     cHTTPX_AppServer(&app, "public", &public_config);
 
 chttpx_serv_t* admin_server =
-    cHTTPX_AppServer(&app, "admin", &admin_config);
+    cHTTPX_AppServerBind(&app, "admin", &admin_config, "127.0.0.1");
 
 if (!public_server || !admin_server)
 {
@@ -83,7 +83,9 @@ Resolution is by name:
 - local `AppServer` → direct in-process dispatch through the target route/middleware pipeline, without a new TCP connection;
 - `AppRemote` → outbound HTTP or HTTPS.
 
-The normal call inherits body, body size, content type, request ID, language, and relevant request headers.
+`cHTTPX_Call` inherits the request body and its type. For `AppRemote` the library generates fresh destination and body headers. The only inherited metadata is `Accept`, language (`Accept-Language`) and request ID (`X-Request-ID`). Services that relied on forwarding `Authorization`, `Cookie` or custom headers must account for this change.
+
+Local calls retain request context and headers. Before copying the body, local `Call` and `CallEx` enforce the target's `max_body_size`, plus `max_upload_size` for file types. Exceeding either limit returns `cHTTPX_ERR_LIMIT` before dispatch.
 
 ## CallEx
 

@@ -2,7 +2,11 @@
 #include "cHTTPX_body.h"
 #include "cHTTPX_headers.h"
 
+#include "cHTTPX_internal.h"
+
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -481,8 +485,30 @@ static void test_many_form_values(void)
     cHTTPX_ResponseCleanup(&res);
 }
 
+static void test_failed_request_closes_stream(void)
+{
+    chttpx_serv_t server = {0};
+    const char* invalid[] = {"bad\r\n\r\n", "POST /file?name=%zz HTTP/1.1\r\nHost: localhost\r\n\r\n"};
+    for (size_t i = 0; i < CHTTPX_ARRAY_LEN(invalid); ++i)
+    {
+        char headers[128];
+        strcpy(headers, invalid[i]);
+        FILE* stream = tmpfile();
+        assert(stream);
+        int fd = fileno(stream);
+        char* response = NULL;
+        size_t size = 0;
+        assert(_chttpx_execute_http1(&server, -1, NULL, headers, strlen(headers), NULL, 0,
+                                    stream, 1, NULL, &response, &size, "127.0.0.1", NULL) == cHTTPX_OK);
+        assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+        assert(size >= 12 && !memcmp(response, "HTTP/1.1 400", 12));
+        free(response);
+    }
+}
+
 int main(void)
 {
+    test_failed_request_closes_stream();
     test_many_form_values();
     test_request_lifecycle();
     test_request_internal_indexes();

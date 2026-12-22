@@ -15,7 +15,7 @@ if (cHTTPX_AppInit(&app) != cHTTPX_OK)
 
 ## Несколько локальных серверов
 
-Каждый server получает собственные routes, middleware, CORS, logger, limits и listener.
+У каждого сервера свои маршруты, middleware и лимиты. В этом примере административный порт доступен только на этой машине.
 
 ```c
 chttpx_config_t public_config = cHTTPX_DefaultConfig();
@@ -28,7 +28,7 @@ chttpx_serv_t* public_server =
     cHTTPX_AppServer(&app, "public", &public_config);
 
 chttpx_serv_t* admin_server =
-    cHTTPX_AppServer(&app, "admin", &admin_config);
+    cHTTPX_AppServerBind(&app, "admin", &admin_config, "127.0.0.1");
 ```
 
 Имена должны быть уникальны внутри App и не должны совпадать с именами `AppRemote`.
@@ -80,7 +80,9 @@ int result = cHTTPX_Call(
 
 Если `payments` зарегистрирован через `AppRemote`, выполняется HTTP- или HTTPS-запрос.
 
-Обычный `Call` наследует body, body size, content type, request ID, language и нужные headers текущего request.
+Вызов `cHTTPX_Call` наследует тело запроса и его тип. При отправке в `AppRemote` библиотека формирует заголовки для нового адреса и тела. Из входящего запроса передаются только `Accept`, язык (`Accept-Language`) и идентификатор запроса (`X-Request-ID`). `Authorization`, `Cookie` и произвольные заголовки остаются в текущем сервисе. Если удалённому сервису требуется авторизация, учтите это при обновлении.
+
+Локальные вызовы сохраняют контекст и заголовки. Перед копированием тела `Call` и `CallEx` проверяют `max_body_size` целевого сервера, для файлов дополнительно действует `max_upload_size`. Превышение возвращает `cHTTPX_ERR_LIMIT` до запуска обработчика.
 
 ## cHTTPX_CallEx
 

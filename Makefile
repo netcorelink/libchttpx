@@ -38,6 +38,7 @@ DEP_LDFLAGS = $(if $(strip $(CJSON_LIBS)),$(CJSON_LIBS),-lcjson) -lz $(if $(stri
 LIN_LDFLAGS = $(DEP_LDFLAGS) $(TLS_LDFLAGS)
 TEST_TARGET = $(BINDIR)/test_core
 TEST_SERVER_TARGET = $(BINDIR)/test_server
+TEST_LARGE_UPLOAD_TARGET = $(BINDIR)/test_large_upload
 TEST_SANITIZE_TARGET = $(BINDIR)/test_core_sanitize
 TEST_SERVER_SANITIZE_TARGET = $(BINDIR)/test_server_sanitize
 TEST_TSAN_TARGET = $(BINDIR)/test_server_tsan
@@ -146,6 +147,15 @@ $(TEST_TARGET): tests/test_core.c $(LIN_SRCS)
 $(TEST_SERVER_TARGET): tests/test_server.c $(LIN_SRCS)
 	@mkdir -p $(BINDIR)
 	$(CC) $(CFLAGS) -std=gnu11 -g tests/test_server.c $(LIN_SRCS) -o $@ $(LIN_LDFLAGS) -pthread
+
+# Optional integration test. Writes one 500 MiB temporary file on the server.
+.PHONY: test-large-upload
+test-large-upload: $(TEST_LARGE_UPLOAD_TARGET)
+	$(TEST_LARGE_UPLOAD_TARGET)
+
+$(TEST_LARGE_UPLOAD_TARGET): tests/test_large_upload.c $(LIN_SRCS)
+	@mkdir -p $(BINDIR)
+	$(CC) $(CFLAGS) -std=gnu11 -g $< $(LIN_SRCS) -o $@ $(LIN_LDFLAGS) -pthread
 
 test-sanitize:
 	@mkdir -p $(BINDIR)

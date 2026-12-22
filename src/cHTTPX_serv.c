@@ -9,6 +9,8 @@
  */
 
 #include "cHTTPX_serv.h"
+#include "cHTTPX_internal.h"
+#include <arpa/inet.h>
 
 #include "cHTTPX_utils.h"
 #include "cHTTPX_crosspltm.h"
@@ -193,11 +195,28 @@ chttpx_config_t cHTTPX_DefaultConfig(void)
  */
 int _chttpx_server_init(chttpx_serv_t* server, struct chttpx_app* app, const char* name, const chttpx_config_t* config)
 {
+    return _chttpx_server_init_at(server, app, name, config, NULL);
+}
+
+int _chttpx_server_init_at(chttpx_serv_t* server, struct chttpx_app* app, const char* name,
+                           const chttpx_config_t* config, const char* address)
+{
     if (!server || !app || !name || !*name || !config || config->max_clients == 0 ||
-        config->network_mode < cHTTPX_NETWORK_IPV4 || config->network_mode > cHTTPX_NETWORK_DUAL ||
+        config->network_mode < cHTTPX_NETWORK_IPV4 || config->network_mode > cHTTPX_NETWORK_INTERNAL ||
+        (config->network_mode == cHTTPX_NETWORK_INTERNAL && (address || config->tls.enabled)) ||
         (config->languages_count > 0 && !config->languages))
         return cHTTPX_ERR_INVALID_ARGUMENT;
 
+    int family = config->network_mode == cHTTPX_NETWORK_IPV4 ? AF_INET : AF_INET6;
+    struct in_addr ipv4 = {0};
+    struct in6_addr ipv6 = IN6ADDR_ANY_INIT;
+    if (address)
+    {
+        if (config->network_mode != cHTTPX_NETWORK_IPV6 && inet_pton(AF_INET, address, &ipv4) == 1)
+            family = AF_INET;
+        else if (config->network_mode == cHTTPX_NETWORK_IPV4 || inet_pton(AF_INET6, address, &ipv6) != 1)
+            return cHTTPX_ERR_INVALID_ARGUMENT;
+    }
     memset(server, 0, sizeof(*server));
     invalidate_socket(server);
 
@@ -234,7 +253,20 @@ int _chttpx_server_init(chttpx_serv_t* server, struct chttpx_app* app, const cha
 
     _recovery_init();
 
-    int family = config->network_mode == cHTTPX_NETWORK_IPV4 ? AF_INET : AF_INET6;
+    if (config->network_mode == cHTTPX_NETWORK_INTERNAL)
+    {
+        server->port = 0;
+        int result = _chttpx_metrics_server_init(server, config->metrics_enabled);
+        if (result != cHTTPX_OK)
+        {
+            free_server_languages(server);
+            free(server->name);
+            server->name = NULL;
+            return result;
+        }
+        server->initialized = true;
+        return cHTTPX_OK;
+    }
     server->server_fd = socket(family, SOCK_STREAM, 0);
     if (!socket_valid(server->server_fd))
         goto socket_error;
@@ -265,7 +297,7 @@ int _chttpx_server_init(chttpx_serv_t* server, struct chttpx_app* app, const cha
         struct sockaddr_in* addr4 = (struct sockaddr_in*)&addr;
         addr4->sin_family = AF_INET;
         addr4->sin_port = htons(config->port);
-        addr4->sin_addr.s_addr = htonl(INADDR_ANY);
+        addr4->sin_addr = ipv4;
         address_size = sizeof(*addr4);
     }
     else
@@ -273,6 +305,7 @@ int _chttpx_server_init(chttpx_serv_t* server, struct chttpx_app* app, const cha
         struct sockaddr_in6* addr6 = (struct sockaddr_in6*)&addr;
         addr6->sin6_family = AF_INET6;
         addr6->sin6_port = htons(config->port);
+        addr6->sin6_addr = ipv6;
         address_size = sizeof(*addr6);
     }
 

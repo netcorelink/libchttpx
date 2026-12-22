@@ -1218,13 +1218,15 @@ extern "C"
     {
         cHTTPX_NETWORK_IPV4 = 0,
         cHTTPX_NETWORK_IPV6,
-        cHTTPX_NETWORK_DUAL
+        cHTTPX_NETWORK_DUAL,
+        cHTTPX_NETWORK_INTERNAL /* Local Call/CallEx only, no listener. */
     } chttpx_network_mode_t;
 
 #ifndef CHTTPX_DISABLE_LEGACY_SERVER_ENUM_NAMES
 #define CHTTPX_NETWORK_IPV4 cHTTPX_NETWORK_IPV4
 #define CHTTPX_NETWORK_IPV6 cHTTPX_NETWORK_IPV6
 #define CHTTPX_NETWORK_DUAL cHTTPX_NETWORK_DUAL
+#define CHTTPX_NETWORK_INTERNAL cHTTPX_NETWORK_INTERNAL
 #endif
 
     typedef struct
@@ -1582,6 +1584,10 @@ extern "C"
     /** Create an App-managed HTTP server using the supplied configuration. */
     chttpx_serv_t* cHTTPX_AppServer(chttpx_app_t* app, const char* name, const chttpx_config_t* config);
 
+    /** Bind only the supplied numeric IPv4 or IPv6 address. Invalid or incompatible addresses fail. */
+    chttpx_serv_t* cHTTPX_AppServerBind(chttpx_app_t* app, const char* name, const chttpx_config_t* config,
+                                       const char* address);
+
     /** Return client TLS defaults (peer verification enabled, system trust store). */
     chttpx_tls_client_config_t cHTTPX_DefaultTLSClientConfig(void);
 
@@ -1607,7 +1613,7 @@ extern "C"
      */
     int cHTTPX_AppRemoteEx(chttpx_app_t* app, const char* name, const char* base_url, const chttpx_tls_client_config_t* tls_config);
 
-    /** Start every local server in the App in its own listener thread. */
+    /** Start one thread per network listener. Internal servers remain in-process. */
     int cHTTPX_AppStart(chttpx_app_t* app);
 
     /** Wait until all started server listener threads exit. */
@@ -1626,8 +1632,9 @@ extern "C"
      * TCP connection. AppRemote targets are called over HTTP or HTTPS with a
      * fixed 30-second connect/send/receive timeout.
      *
-     * The current body, content type, request id, language and request headers
-     * are inherited from req.
+     * The request body and content type are inherited. Remote calls forward
+     * only Accept, language and request ID metadata. Local calls preserve
+     * headers and enforce the target body limit before copying the body.
      */
     int cHTTPX_Call(chttpx_request_t* req, const char* server_name, const char* method, const char* path, chttpx_response_t* res);
 
@@ -1642,8 +1649,8 @@ extern "C"
      * Extended call variant.
      *
      * Use options to override the body/content type inherited by cHTTPX_Call().
-     * More call-level customization can be added to this structure later
-     * without introducing separate call functions.
+     * Local calls return cHTTPX_ERR_LIMIT when the target body limit or
+     * applicable upload limit is exceeded.
      */
     int cHTTPX_CallEx(chttpx_request_t* req, const char* server_name, const char* method, const char* path,
                       const chttpx_call_options_t* options, chttpx_response_t* res);
@@ -2254,7 +2261,8 @@ typedef void (*chttpx_wsocket_close_handler_t)(chttpx_wsocket_t* wsocket, uint16
 typedef void (*chttpx_wsocket_route_t)(chttpx_wsocket_t* wsocket);
 
 /**
- * Register a WebSocket route on a router path prefix.
+ * Register a WebSocket route on a router path prefix. Register router
+ * middleware first. Server and router checks run before CONNECT succeeds.
  *
  * @param router Target router.
  * @param path Path relative to the router prefix.

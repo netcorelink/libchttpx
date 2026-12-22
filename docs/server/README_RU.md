@@ -49,6 +49,18 @@ config.network_mode = cHTTPX_NETWORK_DUAL;
 
 При `cHTTPX_NETWORK_DUAL` один server доступен и через `http://127.0.0.1:8080`, и через `http://[::1]:8080`. IPv4-mapped адреса нормализуются перед записью в `req->client_ip`, поэтому IPv4 client будет иметь адрес `127.0.0.1`, а не `::ffff:127.0.0.1`.
 
+Для локальных вызовов между сервисами задайте `cHTTPX_NETWORK_INTERNAL`. Сервер доступен через `cHTTPX_Call` и `cHTTPX_CallEx`, не открывает TCP-порт и не создаёт сетевой пул потоков. Для сетевого сервера можно явно указать числовой адрес IPv4 или IPv6. Несовместимый адрес, а также попытка задать адрес или TLS для внутреннего сервера приводят к ошибке создания.
+
+```c
+chttpx_config_t local = cHTTPX_DefaultConfig();
+local.network_mode = cHTTPX_NETWORK_INTERNAL;
+chttpx_serv_t* jobs = cHTTPX_AppServer(&app, "jobs", &local);
+
+chttpx_config_t admin = cHTTPX_DefaultConfig();
+admin.port = 9090;
+chttpx_serv_t* dashboard = cHTTPX_AppServerBind(&app, "admin", &admin, "127.0.0.1");
+```
+
 ## Собственные лимиты
 
 ```c
@@ -125,11 +137,9 @@ cHTTPX_AppShutdown(&app);
 
 ## Event-driven runtime и worker pool
 
-Sockets работают в non-blocking режиме и остаются на server event loop, поэтому worker thread больше не занят ожиданием сетевого I/O. На Linux используется `epoll`.
+Цикл событий выполняет неблокирующее чтение и запись для обычных HTTP/2-запросов. Пул из 32 потоков разбирает полученные данные, выполняет обработчики и формирует порции ответа. Пока клиент не передаёт данные или сокет не готов к записи, рабочий поток свободен. Обработка одной HTTP/2-сессии последовательно передаётся между циклом событий и пулом.
 
-Connection попадает во внутренний фиксированный пул из **32 worker threads** только после того, как HTTP request полностью принят. Worker выполняет middleware, routing и application handler и не вызывает `recv()` или `send()`. Готовый сериализованный response возвращается в event loop и отправляется только когда socket готов к записи.
-
-Количество workers намеренно не добавлено в `chttpx_config_t` и не может изменяться кодом приложения. `max_clients` ограничивает число accepted/in-flight connections, а не количество OS threads. Большие multipart/chunked uploads во время приёма остаются disk-backed.
+Синхронный обработчик, в том числе длительная отправка SSE, занимает рабочий поток до возврата. Лимит `max_clients` ограничивает число соединений.
 
 ## Thread safety
 
@@ -139,4 +149,4 @@ Routes/middleware настраивайте до `AppStart/AppRun`. Во врем
 
 ## HTTP model
 
-Текущая реализация работает по HTTP/2. Для соединений без TLS используется h2c prior knowledge, а TLS-серверы согласовывают `h2` через ALPN. Несколько HTTP/2 stream могут использовать одно соединение, при этом публичный App/router/handler API не меняется.
+Без TLS сервер различает HTTP/1.1 и HTTP/2 с предварительным знанием протокола (h2c). При TLS HTTP/2 согласуется через ALPN.

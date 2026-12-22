@@ -21,6 +21,7 @@
  */
 
 #include "cHTTPX_media.h"
+#include "cHTTPX_internal.h"
 
 #include "cHTTPX_headers.h"
 #include "internal_logger.h"
@@ -103,11 +104,12 @@ static void remove_temporary_file(void* resource)
  * @param path_size Parameter `path_size`.
  * @return Open temporary file or NULL on failure.
  */
-static FILE* create_temporary_file(char* path, size_t path_size)
+static FILE* create_upload(char* path, size_t path_size)
 {
-    if (path_size < 24)
+    static const char pattern[] = "/tmp/chttpx-upload-XXXXXX";
+    if (path_size < sizeof(pattern))
         return NULL;
-    snprintf(path, path_size, "/tmp/chttpx-upload-XXXXXX");
+    memcpy(path, pattern, sizeof(pattern));
     int fd = mkstemp(path);
     if (fd < 0)
     {
@@ -121,6 +123,21 @@ static FILE* create_temporary_file(char* path, size_t path_size)
         close(fd);
         remove(path);
     }
+    return file;
+}
+
+/* Raw data is already in its final location. Multipart data needs a
+ * separate, anonymous stream until the parser splits out the parts. */
+FILE* _chttpx_upload_stream(const char* type, char* path, size_t size)
+{
+    if (!path || !size)
+        return NULL;
+    path[0] = '\0';
+    if (cHTTPX_MimeMatch(type, cHTTPX_CTYPE_MULTI))
+        return tmpfile();
+    FILE* file = create_upload(path, size);
+    if (!file)
+        path[0] = '\0';
     return file;
 }
 
@@ -158,24 +175,30 @@ static int track_file(chttpx_request_t* req, const char* path, const char* field
         return 0;
     req->files = files;
 
+    chttpx_file_t* file = &files[req->files_count];
+    memset(file, 0, sizeof(*file));
+    file->field_name = cHTTPX_Strdup(req, field_name ? field_name : "file");
+    file->original_name = cHTTPX_Strdup(req, original_name ? original_name : "upload.bin");
+    file->content_type = cHTTPX_Strdup(req, content_type ? content_type : cHTTPX_CTYPE_OCTET);
+    file->size = size;
+    file->temporary = true;
+    if (!file->field_name || !file->original_name || !file->content_type)
+        return 0;
     char* owned_path = strdup(path);
     if (!owned_path || cHTTPX_Defer(req, owned_path, remove_temporary_file) != 0)
     {
         free(owned_path);
         return 0;
     }
-
-    chttpx_file_t* file = &files[req->files_count++];
-    memset(file, 0, sizeof(*file));
     file->path = owned_path;
-    file->field_name = cHTTPX_Strdup(req, field_name ? field_name : "file");
-    file->original_name = cHTTPX_Strdup(req, original_name ? original_name : "upload.bin");
-    file->content_type = cHTTPX_Strdup(req, content_type ? content_type : cHTTPX_CTYPE_OCTET);
-    file->size = size;
-    file->temporary = true;
-    if (req->files_count == 1)
+    if (++req->files_count == 1)
         snprintf(req->filename, sizeof(req->filename), "%s", path);
-    return file->field_name && file->original_name && file->content_type;
+    return 1;
+}
+
+int _chttpx_track_raw(chttpx_request_t* req, const char* path)
+{
+    return track_file(req, path, "file", "upload.bin", req->content_type, req->content_length);
 }
 
 /**
@@ -404,16 +427,18 @@ static void parse_multipart_buffered(chttpx_request_t* req)
         if (has_filename)
         {
             char path[512];
-            FILE* file = create_temporary_file(path, sizeof(path));
+            FILE* file = create_upload(path, sizeof(path));
             if (!file || fwrite(data, 1, data_size, file) != data_size)
             {
                 if (file)
+                {
                     fclose(file);
+                    remove(path);
+                }
                 req->_parse_status = cHTTPX_StatusInternalServerError;
                 return;
             }
-            fclose(file);
-            if (!track_file(req, path, name, filename, content_type, data_size))
+            if (fclose(file) != 0 || !track_file(req, path, name, filename, content_type, data_size))
             {
                 remove(path);
                 req->_parse_status = cHTTPX_StatusInternalServerError;
@@ -650,7 +675,7 @@ static void parse_multipart_stream(chttpx_request_t* req, FILE* stream)
         if (has_filename)
         {
             char path[512];
-            FILE* file = create_temporary_file(path, sizeof(path));
+            FILE* file = create_upload(path, sizeof(path));
             if (!file)
                 goto internal_error;
 
@@ -668,9 +693,7 @@ static void parse_multipart_stream(chttpx_request_t* req, FILE* stream)
                 remove(path);
                 goto internal_error;
             }
-            fclose(file);
-
-            if (!track_file(req, path, name, filename, content_type, (size_t)(end - start)))
+            if (fclose(file) != 0 || !track_file(req, path, name, filename, content_type, (size_t)(end - start)))
             {
                 remove(path);
                 goto internal_error;
@@ -727,7 +750,7 @@ static void save_raw_upload_stream(chttpx_request_t* req, FILE* stream)
     }
 
     char path[512];
-    FILE* file = create_temporary_file(path, sizeof(path));
+    FILE* file = create_upload(path, sizeof(path));
     if (!file)
     {
         req->_parse_status = cHTTPX_StatusInternalServerError;
@@ -749,8 +772,7 @@ static void save_raw_upload_stream(chttpx_request_t* req, FILE* stream)
     if (ferror(stream) || total != req->content_length)
         goto internal_error;
 
-    fclose(file);
-    if (!track_file(req, path, "file", "upload.bin", req->content_type, total))
+    if (fclose(file) != 0 || !track_file(req, path, "file", "upload.bin", req->content_type, total))
     {
         remove(path);
         req->_parse_status = cHTTPX_StatusInternalServerError;
@@ -773,7 +795,7 @@ internal_error:
 static void save_raw_upload(chttpx_request_t* req, char* initial_buffer, size_t initial_len)
 {
     char path[512];
-    FILE* file = create_temporary_file(path, sizeof(path));
+    FILE* file = create_upload(path, sizeof(path));
     if (!file)
     {
         req->_parse_status = cHTTPX_StatusInternalServerError;
@@ -806,8 +828,7 @@ static void save_raw_upload(chttpx_request_t* req, char* initial_buffer, size_t 
         total += (size_t)received;
     }
 
-    fclose(file);
-    if (!track_file(req, path, "file", "upload.bin", req->content_type, total))
+    if (fclose(file) != 0 || !track_file(req, path, "file", "upload.bin", req->content_type, total))
     {
         remove(path);
         req->_parse_status = cHTTPX_StatusInternalServerError;
@@ -829,7 +850,11 @@ bad_request:
  */
 void _parse_media(chttpx_request_t* req, char* buffer, size_t buffer_len)
 {
-    if (!req || !req->content_type[0] || req->_parse_status)
+    if (!req || req->_parse_status)
+        return;
+    if (!req->content_type[0] && req->content_length && req->_multipart_stream)
+        strcpy(req->content_type, cHTTPX_CTYPE_OCTET);
+    if (!req->content_type[0])
         return;
 
     if (cHTTPX_MimeMatch(req->content_type, cHTTPX_CTYPE_MULTI))
@@ -841,7 +866,7 @@ void _parse_media(chttpx_request_t* req, char* buffer, size_t buffer_len)
         else
             req->_parse_status = cHTTPX_StatusBadRequest;
     }
-    else if (cHTTPX_MimeMatch(req->content_type, cHTTPX_CTYPE_FORM))
+    else if (cHTTPX_MimeMatch(req->content_type, cHTTPX_CTYPE_FORM) && req->body)
         parse_urlencoded(req);
     else if (req->content_length > 0 && !cHTTPX_MimeMatch(req->content_type, cHTTPX_CTYPE_JSON) &&
              !cHTTPX_MimeMatch(req->content_type, "text/*"))
@@ -851,17 +876,22 @@ void _parse_media(chttpx_request_t* req, char* buffer, size_t buffer_len)
         else if (req->body)
         {
             char path[512];
-            FILE* file = create_temporary_file(path, sizeof(path));
+            FILE* file = create_upload(path, sizeof(path));
             if (!file || fwrite(req->body, 1, req->body_size, file) != req->body_size)
             {
                 if (file)
+                {
                     fclose(file);
+                    remove(path);
+                }
                 req->_parse_status = cHTTPX_StatusInternalServerError;
                 return;
             }
-            fclose(file);
-            if (!track_file(req, path, "file", "upload.bin", req->content_type, req->body_size))
+            if (fclose(file) != 0 || !track_file(req, path, "file", "upload.bin", req->content_type, req->body_size))
+            {
+                remove(path);
                 req->_parse_status = cHTTPX_StatusInternalServerError;
+            }
         }
         else
             save_raw_upload(req, buffer, buffer_len);
@@ -939,10 +969,18 @@ bool cHTTPX_MimeMatch(const char* mime, const char* pattern)
         return false;
     const char* semicolon = strchr(mime, ';');
     size_t mime_size = semicolon ? (size_t)(semicolon - mime) : strlen(mime);
+    while (mime_size && (mime[mime_size - 1] == ' ' || mime[mime_size - 1] == '\t'))
+        --mime_size;
     size_t pattern_size = strlen(pattern);
     if (pattern_size >= 2 && pattern[pattern_size - 1] == '*' && pattern[pattern_size - 2] == '/')
         return mime_size >= pattern_size - 1 && strncasecmp(mime, pattern, pattern_size - 1) == 0;
     return mime_size == pattern_size && strncasecmp(mime, pattern, mime_size) == 0;
+}
+
+bool _chttpx_memory_body(const char* type)
+{
+    return cHTTPX_MimeMatch(type, cHTTPX_CTYPE_JSON) || cHTTPX_MimeMatch(type, cHTTPX_CTYPE_FORM) ||
+           cHTTPX_MimeMatch(type, "text/*");
 }
 
 /** @copydoc cHTTPX_MimeIsImage */

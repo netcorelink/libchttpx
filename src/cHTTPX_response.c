@@ -681,7 +681,7 @@ static void close_prefetched_stream(void* resource)
  *
  * @param req Current HTTP request.
  */
-static void free_request_object(chttpx_request_t* req, bool owns_body)
+void _chttpx_free_request(chttpx_request_t* req, bool owns_body)
 {
     if (!req)
         return;
@@ -743,6 +743,7 @@ static chttpx_request_t* parse_prefetched_request(chttpx_serv_t* server, chttpx_
     char protocol[16];
     if (!headers || sscanf(headers, "%15s %4095s %15s", method, path, protocol) != 3)
     {
+        strcpy(req->protocol, "HTTP/1.1");
         req->_parse_status = cHTTPX_StatusBadRequest;
         return req;
     }
@@ -763,7 +764,7 @@ static chttpx_request_t* parse_prefetched_request(chttpx_serv_t* server, chttpx_
 }
 
 /* Scan the fields once before middleware can modify them. First occurrence wins. */
-static void prepare_request(chttpx_request_t* req)
+void _chttpx_prepare_request(chttpx_request_t* req)
 {
     const char *type = NULL, *agent = NULL, *id = NULL, *language = NULL;
     bool cookies = false;
@@ -821,7 +822,7 @@ int _chttpx_dispatch(chttpx_serv_t* server, chttpx_request_t* req, chttpx_respon
 
     struct timespec request_start;
     clock_gettime(CLOCK_MONOTONIC, &request_start);
-    _chttpx_metrics_request_begin(server, req->body_size);
+    _chttpx_metrics_request_begin(server, req->_multipart_stream ? req->content_length : req->body_size);
 
     chttpx_route_t* route = find_route(req);
     memset(res, 0, sizeof(*res));
@@ -1000,10 +1001,10 @@ static int stream_file_response(chttpx_request_t* req, chttpx_response_t* res)
 int _chttpx_execute_prefetched(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session, char* headers, size_t header_size, unsigned char* body, size_t body_size, FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport, char** output, size_t* output_size)
 {
     return _chttpx_execute_http1(server, client_fd, tls_session, headers, header_size, body, body_size, body_stream,
-                                 content_length, stream_transport, output, output_size, cHTTPX_ClientInetIP(client_fd));
+                                 content_length, stream_transport, output, output_size, cHTTPX_ClientInetIP(client_fd), NULL);
 }
 
-int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session, char* headers, size_t header_size, unsigned char* body, size_t body_size, FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport, char** output, size_t* output_size, const char* client_ip)
+int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session, char* headers, size_t header_size, unsigned char* body, size_t body_size, FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport, char** output, size_t* output_size, const char* client_ip, char* upload_path)
 {
     if (!server || !headers || !output || !output_size)
     {
@@ -1021,16 +1022,26 @@ int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t client_fd, void
     if (stream_transport)
         req->_stream_transport = *stream_transport;
 
-    return _chttpx_execute_request(req, headers, header_size, NULL, output, output_size);
+    return _chttpx_execute_request(req, headers, header_size, upload_path, NULL, output, output_size);
 }
 
-int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_size, chttpx_submit_fn submit, char** output, size_t* output_size)
+int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_size, char* upload_path, chttpx_submit_fn submit, char** output, size_t* output_size)
 {
     chttpx_serv_t* server = req->_server;
     if (!req->_parse_status)
     {
-        prepare_request(req);
-        _parse_media(req, headers, header_size);
+        _chttpx_prepare_request(req);
+        if (!req->_parse_status && req->content_length && upload_path && *upload_path)
+        {
+            if (!req->content_type[0])
+                strcpy(req->content_type, cHTTPX_CTYPE_OCTET);
+            if (_chttpx_track_raw(req, upload_path))
+                *upload_path = '\0'; /* The request now owns removal of the file. */
+            else
+                req->_parse_status = cHTTPX_StatusInternalServerError;
+        }
+        else
+            _parse_media(req, headers, header_size);
     }
     /* Error and preflight assign the whole response. Dispatch initializes it
      * before running any middleware or handler. */
@@ -1064,8 +1075,8 @@ int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_
         result = build_response_buffer(req, &res, output, output_size);
 
     cHTTPX_ResponseCleanup(&res);
-    /* HTTP/2 keeps its body buffer (or upload mapping) on the stream. */
-    free_request_object(req, !submit);
+    /* HTTP/2 keeps its body buffer on the stream. */
+    _chttpx_free_request(req, !submit);
     return result;
 }
 

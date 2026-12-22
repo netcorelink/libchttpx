@@ -93,7 +93,9 @@ cHTTPX_MimeIsVideo(mime);
 cHTTPX_MimeIsAudio(mime);
 ```
 
-## Большие uploads
+## Потоковая загрузка
+
+В HTTP/1.1 и HTTP/2 сервер записывает бинарные данные во временный файл с первого блока. У таких запросов `req->body == NULL`, `req->body_size == 0`, а `req->content_length` содержит фактический размер тела. Используйте `cHTTPX_RequestFile` для бинарного файла, `cHTTPX_FormFile` для поля multipart или `cHTTPX_OnBodyChunk` для чтения первого файла по частям. При вызове `cHTTPX_Call` на удалённый сервис библиотека читает исходное тело с диска порциями.
 
 Multipart body записывается во временный disk-backed stream и не требует RAM размером со весь upload.
 

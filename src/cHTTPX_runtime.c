@@ -65,6 +65,7 @@ typedef struct chttpx_connection
     void* tls_session;
     chttpx_connection_state_t state;
     bool http2;
+    uint32_t interest;
     chttpx_h2_server_t* session;
     char client_ip[sizeof(((chttpx_request_t*)0)->client_ip)];
     char* headers;
@@ -75,13 +76,12 @@ typedef struct chttpx_connection
     size_t body_size;
     size_t body_capacity;
     FILE* body_stream;
+    char upload_path[64];
     size_t content_length;
     size_t body_received;
     size_t body_limit;
     bool chunked;
     bool memory_body;
-    bool multipart_body;
-    bool discard_body;
     chttpx_chunk_state_t chunk_state;
     char chunk_line[CHTTPX_CHUNK_LINE_MAX];
     size_t chunk_line_size;
@@ -238,7 +238,8 @@ static void runtime_worker_execute(void* job, void* context)
         connection->worker_result = cHTTPX_ERR_STATE;
     else if (connection->http2)
         connection->worker_result = _chttpx_http2_step(&connection->session, connection->server, connection->fd,
-                                                        connection->tls_session, connection->client_ip);
+                                                        connection->tls_session, connection->client_ip,
+                                                        connection->write_buffer, &connection->write_size);
     else
     {
         unsigned char* body = connection->body;
@@ -247,9 +248,9 @@ static void runtime_worker_execute(void* job, void* context)
         connection->body_stream = NULL;
 
         connection->worker_result = _chttpx_execute_http1(connection->server, connection->fd, connection->tls_session,
-                                                               connection->headers, connection->header_end, body, connection->body_size,
-                                                               stream, connection->content_length, NULL,
-                                                               &connection->write_buffer, &connection->write_size, connection->client_ip);
+                                                         connection->headers, connection->header_end, body, connection->body_size,
+                                                         stream, connection->content_length, NULL, &connection->write_buffer,
+                                                         &connection->write_size, connection->client_ip, connection->upload_path);
 
         free(connection->headers);
         connection->headers = NULL;
@@ -280,6 +281,25 @@ static void connection_unlink(chttpx_runtime_t* runtime, chttpx_connection_t* co
     }
 }
 
+/* Both socket backends are level-triggered. Keep the current interest on
+ * the loop thread and register only when I/O actually needs to wait. */
+static int connection_watch(chttpx_connection_t* connection, uint32_t events)
+{
+    if (connection->interest == events)
+        return 0;
+    chttpx_event_loop_t* loop = connection->runtime->event_loop;
+    int result = 0;
+    if (!events)
+        _chttpx_event_del(loop, connection->fd);
+    else if (!connection->interest)
+        result = _chttpx_event_add(loop, connection->fd, events, connection);
+    else
+        result = _chttpx_event_mod(loop, connection->fd, events, connection);
+    if (!result)
+        connection->interest = events;
+    return result;
+}
+
 /**
  * Close socket/TLS state and free connection buffers.
  *
@@ -292,7 +312,7 @@ static void connection_close(chttpx_runtime_t* runtime, chttpx_connection_t* con
         return;
 
     connection->state = CHTTPX_CONN_CLOSING;
-    _chttpx_event_del(runtime->event_loop, connection->fd);
+    connection_watch(connection, 0);
     connection_unlink(runtime, connection);
 
     STDDEBUG("client disconnected fd=%d server=%s", connection->fd, connection->server && connection->server->name ? connection->server->name : "-");
@@ -309,6 +329,8 @@ static void connection_close(chttpx_runtime_t* runtime, chttpx_connection_t* con
 
     if (connection->body_stream)
         fclose(connection->body_stream);
+    if (connection->upload_path[0])
+        remove(connection->upload_path);
 
     free(connection->write_buffer);
 
@@ -340,24 +362,6 @@ static bool span_equal_ci(const char* value, size_t value_size, const char* expe
 {
     size_t expected_size = strlen(expected);
     return value_size == expected_size && strncasecmp(value, expected, value_size) == 0;
-}
-
-/**
- * Test whether a Content-Type matches an expected value.
- *
- * @param value Value as a null-terminated C string.
- * @param expected Expected as a null-terminated C string.
- * @return True when the values match.
- */
-static bool content_type_matches(const char* value, const char* expected)
-{
-    if (!value || !expected)
-        return false;
-    size_t expected_size = strlen(expected);
-    if (strncasecmp(value, expected, expected_size) != 0)
-        return false;
-    char suffix = value[expected_size];
-    return suffix == '\0' || suffix == ';' || suffix == ' ' || suffix == '\t';
 }
 
 /**
@@ -410,6 +414,7 @@ static int connection_prepare_body(chttpx_connection_t* connection)
     bool has_transfer_encoding = false;
     size_t content_length = 0;
     char content_type[512] = {0};
+    bool has_content_type = false;
 
     while (line < end)
     {
@@ -456,6 +461,9 @@ static int connection_prepare_body(chttpx_connection_t* connection)
         }
         else if (span_equal_ci(name_start, name_size, "Content-Type"))
         {
+            if (has_content_type)
+                return cHTTPX_StatusBadRequest;
+            has_content_type = true;
             size_t copy = value_size < sizeof(content_type) - 1 ? value_size : sizeof(content_type) - 1;
             memcpy(content_type, value_start, copy);
             content_type[copy] = '\0';
@@ -467,31 +475,26 @@ static int connection_prepare_body(chttpx_connection_t* connection)
     if (has_content_length && has_transfer_encoding)
         return cHTTPX_StatusBadRequest;
 
-    connection->memory_body = content_type_matches(content_type, cHTTPX_CTYPE_JSON) || content_type_matches(content_type, cHTTPX_CTYPE_FORM) || strncasecmp(content_type, "text/", 5) == 0;
-    connection->multipart_body = content_type_matches(content_type, cHTTPX_CTYPE_MULTI);
+    connection->memory_body = _chttpx_memory_body(content_type);
     connection->body_limit = connection->memory_body ? connection->server->max_body_size : connection->server->max_upload_size;
     connection->chunked = has_transfer_encoding;
     connection->content_length = has_content_length ? content_length : 0;
 
-    if (connection->chunked)
-    {
-        connection->chunk_state = CHTTPX_CHUNK_SIZE;
-        if (!connection->memory_body)
-        {
-            connection->body_stream = tmpfile();
-            if (!connection->body_stream)
-                return cHTTPX_StatusInternalServerError;
-        }
-        connection->state = CHTTPX_CONN_READING_BODY;
-        return 0;
-    }
-
     if (connection->content_length > connection->body_limit)
         return cHTTPX_StatusPayloadTooLarge;
-    if (connection->content_length == 0)
+    if (!connection->chunked && connection->content_length == 0)
         return 0;
 
-    if (connection->memory_body)
+    if (connection->chunked)
+        connection->chunk_state = CHTTPX_CHUNK_SIZE;
+
+    if (!connection->memory_body)
+    {
+        connection->body_stream = _chttpx_upload_stream(content_type, connection->upload_path, sizeof(connection->upload_path));
+        if (!connection->body_stream)
+            return cHTTPX_StatusInternalServerError;
+    }
+    else if (!connection->chunked)
     {
         if (connection->content_length == SIZE_MAX)
             return cHTTPX_StatusPayloadTooLarge;
@@ -500,14 +503,6 @@ static int connection_prepare_body(chttpx_connection_t* connection)
             return cHTTPX_StatusInternalServerError;
         connection->body_capacity = connection->content_length + 1;
     }
-    else if (connection->multipart_body)
-    {
-        connection->body_stream = tmpfile();
-        if (!connection->body_stream)
-            return cHTTPX_StatusInternalServerError;
-    }
-    else
-        connection->discard_body = true;
 
     connection->state = CHTTPX_CONN_READING_BODY;
     return 0;
@@ -530,15 +525,17 @@ static int connection_store_decoded(chttpx_connection_t* connection, const unsig
 
     if (connection->memory_body)
     {
+        if (connection->chunk_decoded + size == SIZE_MAX)
+            return 0;
         size_t required = connection->chunk_decoded + size + 1;
         if (required > connection->body_capacity)
         {
             size_t capacity = connection->body_capacity ? connection->body_capacity : 4096;
             while (capacity < required)
             {
-                if (capacity > (connection->body_limit + 1) / 2)
+                if (capacity > SIZE_MAX / 2 || capacity * 2 - 1 > connection->body_limit)
                 {
-                    capacity = connection->body_limit + 1;
+                    capacity = connection->body_limit == SIZE_MAX ? required : connection->body_limit + 1;
                     break;
                 }
                 capacity *= 2;
@@ -752,7 +749,7 @@ static int connection_error_response(chttpx_runtime_t* runtime, chttpx_connectio
     connection->state = CHTTPX_CONN_WRITING;
     connection_touch(connection);
 
-    if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_WRITE, connection) != 0)
+    if (connection_watch(connection, CHTTPX_EVENT_WRITE) != 0)
     {
         connection_close(runtime, connection);
         return 0;
@@ -769,13 +766,23 @@ static int connection_error_response(chttpx_runtime_t* runtime, chttpx_connectio
  */
 static int connection_submit(chttpx_runtime_t* runtime, chttpx_connection_t* connection)
 {
+    if (connection->http2 && !connection->write_buffer)
+    {
+        /* TLS can finish before the first application bytes arrive. */
+        connection->write_buffer = malloc(BUFFER_SIZE);
+        if (!connection->write_buffer)
+        {
+            connection_close(runtime, connection);
+            return 0;
+        }
+    }
     if (!connection->http2 && connection->body_stream)
     {
         if (fflush(connection->body_stream) != 0 || fseek(connection->body_stream, 0, SEEK_SET) != 0)
             return connection_error_response(runtime, connection, cHTTPX_StatusInternalServerError);
     }
 
-    _chttpx_event_del(runtime->event_loop, connection->fd);
+    connection_watch(connection, 0);
     connection->state = CHTTPX_CONN_PROCESSING;
     connection_touch(connection);
     if (!_chttpx_worker_submit(runtime->worker_pool, connection))
@@ -962,7 +969,7 @@ static int connection_tls_step(chttpx_runtime_t* runtime, chttpx_connection_t* c
         connection->http2 = _chttpx_tls_is_http2(connection->tls_session) != 0;
         connection->state = connection->http2 ? CHTTPX_CONN_HTTP2_READY : CHTTPX_CONN_READING_HEADERS;
         connection_touch(connection);
-        if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_READ, connection) != 0)
+        if (connection_watch(connection, CHTTPX_EVENT_READ) != 0)
         {
             connection_close(runtime, connection);
             return 0;
@@ -971,7 +978,7 @@ static int connection_tls_step(chttpx_runtime_t* runtime, chttpx_connection_t* c
     }
     if (result == CHTTPX_IO_WANT_READ)
     {
-        if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_READ, connection) != 0)
+        if (connection_watch(connection, CHTTPX_EVENT_READ) != 0)
         {
             connection_close(runtime, connection);
             return 0;
@@ -980,7 +987,7 @@ static int connection_tls_step(chttpx_runtime_t* runtime, chttpx_connection_t* c
     }
     if (result == CHTTPX_IO_WANT_WRITE)
     {
-        if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_WRITE, connection) != 0)
+        if (connection_watch(connection, CHTTPX_EVENT_WRITE) != 0)
         {
             connection_close(runtime, connection);
             return 0;
@@ -1022,7 +1029,7 @@ static int connection_read_ready(chttpx_runtime_t* runtime, chttpx_connection_t*
         }
         if (result == CHTTPX_IO_WANT_READ)
         {
-            if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_READ, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_READ) != 0)
             {
                 connection_close(runtime, connection);
                 return 0;
@@ -1031,7 +1038,7 @@ static int connection_read_ready(chttpx_runtime_t* runtime, chttpx_connection_t*
         }
         if (result == CHTTPX_IO_WANT_WRITE)
         {
-            if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_WRITE, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_WRITE) != 0)
             {
                 connection_close(runtime, connection);
                 return 0;
@@ -1043,6 +1050,32 @@ static int connection_read_ready(chttpx_runtime_t* runtime, chttpx_connection_t*
         connection_close(runtime, connection);
         return 0;
     }
+}
+
+/* Read here, including bytes buffered by OpenSSL. A worker only gets a job
+ * when there are bytes to decode or frames left to serialize. */
+static int connection_h2_read(chttpx_runtime_t* runtime, chttpx_connection_t* connection)
+{
+    connection->state = CHTTPX_CONN_HTTP2_READY;
+    if (!connection->write_buffer)
+        connection->write_buffer = malloc(BUFFER_SIZE);
+    if (connection->write_buffer)
+    {
+        int n = _chttpx_io_recv_nonblocking(connection->fd, connection->tls_session, connection->write_buffer, BUFFER_SIZE);
+        if (n > 0)
+        {
+            connection->write_size = (size_t)n;
+            return connection_submit(runtime, connection);
+        }
+        if (n == CHTTPX_IO_WANT_READ || n == CHTTPX_IO_WANT_WRITE)
+        {
+            uint32_t events = n == CHTTPX_IO_WANT_WRITE ? CHTTPX_EVENT_WRITE : CHTTPX_EVENT_READ;
+            if (connection_watch(connection, events) == 0)
+                return 1;
+        }
+    }
+    connection_close(runtime, connection);
+    return 0;
 }
 
 /**
@@ -1065,7 +1098,7 @@ static int connection_write_ready(chttpx_runtime_t* runtime, chttpx_connection_t
         }
         if (result == CHTTPX_IO_WANT_WRITE)
         {
-            if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_WRITE, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_WRITE) != 0)
             {
                 connection_close(runtime, connection);
                 return 0;
@@ -1074,7 +1107,7 @@ static int connection_write_ready(chttpx_runtime_t* runtime, chttpx_connection_t
         }
         if (result == CHTTPX_IO_WANT_READ)
         {
-            if (_chttpx_event_mod(runtime->event_loop, connection->fd, CHTTPX_EVENT_READ, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_READ) != 0)
             {
                 connection_close(runtime, connection);
                 return 0;
@@ -1085,6 +1118,22 @@ static int connection_write_ready(chttpx_runtime_t* runtime, chttpx_connection_t
             _chttpx_tls_log_error(connection->server, "-", "TLS response write failed");
         connection_close(runtime, connection);
         return 0;
+    }
+    if (connection->http2)
+    {
+        connection->write_size = connection->write_offset = 0;
+        if (connection->worker_result == CHTTPX_H2_RESCHEDULE)
+            return connection_submit(runtime, connection);
+        if (connection->worker_result == CHTTPX_IO_WANT_READ)
+        {
+            /* OpenSSL may already hold decrypted bytes. Plain sockets can
+             * wait for the next readable event without a speculative recv. */
+            if (connection->tls_session)
+                return connection_h2_read(runtime, connection);
+            connection->state = CHTTPX_CONN_HTTP2_READY;
+            if (connection_watch(connection, CHTTPX_EVENT_READ) == 0)
+                return 1;
+        }
     }
     connection_close(runtime, connection);
     return 0;
@@ -1106,19 +1155,12 @@ static void drain_completions(chttpx_runtime_t* runtime)
         int result = connection->worker_result;
         if (runtime_is_stopping(runtime))
             connection_close(runtime, connection);
-        else if (connection->http2 && result == CHTTPX_H2_RESCHEDULE)
+        else if (connection->http2 && (result == CHTTPX_H2_RESCHEDULE || result == CHTTPX_IO_WANT_READ || result == cHTTPX_OK))
         {
+            connection->state = CHTTPX_CONN_WRITING;
+            connection->write_offset = 0;
             connection_touch(connection);
-            if (!_chttpx_worker_submit(runtime->worker_pool, connection))
-                connection_close(runtime, connection);
-        }
-        else if (connection->http2 && (result == CHTTPX_IO_WANT_READ || result == CHTTPX_IO_WANT_WRITE))
-        {
-            connection->state = CHTTPX_CONN_HTTP2_READY;
-            connection_touch(connection);
-            uint32_t interest = result == CHTTPX_IO_WANT_WRITE ? CHTTPX_EVENT_WRITE : CHTTPX_EVENT_READ;
-            if (_chttpx_event_add(runtime->event_loop, connection->fd, interest, connection) != 0)
-                connection_close(runtime, connection);
+            connection_write_ready(runtime, connection);
         }
         else if (connection->http2 || result != cHTTPX_OK || !connection->write_buffer)
             connection_close(runtime, connection);
@@ -1127,7 +1169,7 @@ static void drain_completions(chttpx_runtime_t* runtime)
             connection->state = CHTTPX_CONN_WRITING;
             connection->write_offset = 0;
             connection_touch(connection);
-            if (_chttpx_event_add(runtime->event_loop, connection->fd, CHTTPX_EVENT_WRITE, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_WRITE) != 0)
                 connection_close(runtime, connection);
         }
 
@@ -1201,7 +1243,7 @@ static void accept_connections(chttpx_runtime_t* runtime)
         if (!server->tls.enabled)
         {
             connection->state = CHTTPX_CONN_PROTOCOL;
-            if (_chttpx_event_add(runtime->event_loop, fd, CHTTPX_EVENT_READ, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_READ) != 0)
                 connection_close(runtime, connection);
             continue;
         }
@@ -1217,7 +1259,7 @@ static void accept_connections(chttpx_runtime_t* runtime)
                 connection_submit(runtime, connection);
                 continue;
             }
-            if (_chttpx_event_add(runtime->event_loop, fd, CHTTPX_EVENT_READ, connection) != 0)
+            if (connection_watch(connection, CHTTPX_EVENT_READ) != 0)
                 connection_close(runtime, connection);
             continue;
         }
@@ -1233,7 +1275,7 @@ static void accept_connections(chttpx_runtime_t* runtime)
             continue;
         }
 
-        if (_chttpx_event_add(runtime->event_loop, fd, interest, connection) != 0)
+        if (connection_watch(connection, interest) != 0)
         {
             connection_close(runtime, connection);
             continue;
@@ -1255,7 +1297,7 @@ static void scan_timeouts(chttpx_runtime_t* runtime)
         chttpx_connection_t* next = connection->next;
         if (connection->state != CHTTPX_CONN_PROCESSING)
         {
-            uint16_t timeout = (connection->state == CHTTPX_CONN_WRITING || (connection->http2 && connection->worker_result == CHTTPX_IO_WANT_WRITE))
+            uint16_t timeout = connection->state == CHTTPX_CONN_WRITING
                 ? connection->server->write_timeout_sec : connection->server->read_timeout_sec;
             if (connection->server->idle_timeout_sec && (!timeout || connection->server->idle_timeout_sec < timeout))
                 timeout = connection->server->idle_timeout_sec;
@@ -1402,12 +1444,12 @@ void _chttpx_runtime_listen(chttpx_serv_t* server)
             {
                 alive = connection_detect_protocol(runtime, connection);
                 if (alive && connection->state == CHTTPX_CONN_HTTP2_READY)
-                    alive = connection_submit(runtime, connection);
+                    alive = connection_h2_read(runtime, connection);
                 else if (alive && connection->state == CHTTPX_CONN_READING_HEADERS)
                     alive = connection_read_ready(runtime, connection);
             }
             else if (connection->state == CHTTPX_CONN_HTTP2_READY)
-                alive = connection_submit(runtime, connection);
+                alive = connection_h2_read(runtime, connection);
             else if (connection->state == CHTTPX_CONN_READING_HEADERS || connection->state == CHTTPX_CONN_READING_BODY)
                 alive = connection_read_ready(runtime, connection);
             else if (connection->state == CHTTPX_CONN_WRITING)
