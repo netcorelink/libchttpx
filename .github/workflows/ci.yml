@@ -97,8 +97,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: brew install cjson nghttp2 pkg-config
+      - name: Build the same cJSON and nghttp2 versions as the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos-package.sh 10.15-x86_64 --ci-deps
+          prefix="$GITHUB_WORKSPACE/.macos-build/10.15-x86_64/prefix"
+          echo "CPATH=$prefix/include" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Build binary
         run: make mac

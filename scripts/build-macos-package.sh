@@ -4,6 +4,7 @@
 # Usage:
 #   scripts/build-macos-package.sh 10.15-x86_64
 #   scripts/build-macos-package.sh 11-arm64
+#   scripts/build-macos-package.sh 10.15-x86_64 --ci-deps
 #
 # Output:
 #   dist/macos/libchttpx-macos-<variant>.tar.gz
@@ -109,7 +110,7 @@ build_cjson() {
 
   echo "==> Building cJSON ${CJSON_VERSION}"
   "${CC}" "${ARCH_FLAGS[@]}" "${MIN_FLAGS[@]}" -O2 -fPIC \
-    -DcJSON_EXPORT_SYMBOLS -shared \
+    -DcJSON_EXPORT_SYMBOLS -shared -Wl,-headerpad_max_install_names \
     -o "${PREFIX}/lib/libcjson.1.dylib" \
     "${src_dir}/cJSON.c" \
     -install_name "@rpath/libcjson.1.dylib" \
@@ -233,7 +234,9 @@ build_libchttpx() {
     exit 1
   fi
 
-  local link_flags="${ARCH_FLAGS[*]} ${MIN_FLAGS[*]} -L${PREFIX}/lib -lcjson -lz -lnghttp2 -lssl -lcrypto -pthread"
+  # Staging expands @rpath references to @loader_path and absolute names.
+  # Reserve space for the larger Mach-O load commands on both architectures.
+  local link_flags="${ARCH_FLAGS[*]} ${MIN_FLAGS[*]} -Wl,-headerpad_max_install_names -L${PREFIX}/lib -lcjson -lz -lnghttp2 -lssl -lcrypto -pthread"
   make -C "${ROOT}" \
     TLS=1 \
     CC="${CC}" \
@@ -361,6 +364,14 @@ pack_tarball() {
 mkdir -p "${PREFIX}/lib" "${PREFIX}/include" "${PREFIX}/lib/pkgconfig"
 
 build_cjson
+if [[ "${2:-}" == "--ci-deps" ]]; then
+  # The CI binaries run from .build, outside the package's loader paths.
+  build_nghttp2
+  for library in "${PREFIX}/lib/libcjson.1.dylib" "${PREFIX}/lib/libnghttp2."*.dylib; do
+    install_name_tool -id "${library}" "${library}"
+  done
+  exit 0
+fi
 build_openssl
 build_nghttp2
 build_libchttpx

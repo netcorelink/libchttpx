@@ -1,5 +1,6 @@
 #include "libchttpx.h"
 #include "cHTTPX_http2.h"
+#include "cHTTPX_utils.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -898,14 +899,14 @@ int main(void)
     interrupt_upload(public_port);
 
     remote_task_t tasks[4];
-    pthread_t workers[4];
+    thread_t workers[4];
     for (int i = 0; i < 4; ++i)
     {
         tasks[i] = (remote_task_t){public_api, i};
-        assert(pthread_create(&workers[i], NULL, concurrent_calls, &tasks[i]) == 0);
+        assert(_thread_create(&workers[i], concurrent_calls, &tasks[i]) == 0);
     }
     for (int i = 0; i < 4; ++i)
-        assert(pthread_join(workers[i], NULL) == 0);
+        assert(_thread_join(workers[i]) == 0);
 
     cHTTPX_AppShutdown(&app);
     cHTTPX_AppShutdown(&remote_app);
