@@ -28,14 +28,30 @@ The library is designed so handlers contain application logic instead of repetit
 
 ### Debian / Ubuntu via APT (recommended)
 
-For Debian/Ubuntu on **amd64**, add the libchttpx APT repository once:
+On Debian/Ubuntu **amd64** install `curl` and `gnupg`. Set `APT_SIGNING_FINGERPRINT` to the full primary key fingerprint without spaces from a verified [release](https://github.com/netcorelink/libchttpx/releases) with signed repository metadata. Run the Bash commands below to replace any previous source entry and scope the key to libchttpx.
 
 ```bash
-curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.sources \
-  | sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null
-
+(
+set -euo pipefail
+key=$(mktemp)
+trap 'rm -f -- "$key"' EXIT
+curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.gpg -o "$key"
+actual=$(gpg --batch --with-colons --show-keys "$key" | awk -F: '$1=="pub"{k=1} k && $1=="fpr"{print $10; k=0}')
+expected=${APT_SIGNING_FINGERPRINT:?Set the fingerprint from the release}
+[[ -n "$actual" && "$actual" == "${expected^^}" ]] || exit 1
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo install -m 0644 "$key" /etc/apt/keyrings/libchttpx.gpg
+sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://netcorelink.github.io/libchttpx/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/libchttpx.gpg
+EOF
 sudo apt update
 sudo apt install libchttpx-dev
+)
 ```
 
 After that, libchttpx updates are installed through the normal APT flow:
@@ -54,11 +70,10 @@ sudo apt remove libchttpx-dev
 Remove the repository itself:
 
 ```bash
-sudo rm /etc/apt/sources.list.d/libchttpx.sources
+sudo rm /etc/apt/sources.list.d/libchttpx.sources /etc/apt/keyrings/libchttpx.gpg
 sudo apt update
 ```
 
-The current repository uses `Trusted: yes`, so users do not need to install a separate GPG key. Package signing can be added later.
 
 Compile an application after installation:
 

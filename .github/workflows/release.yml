@@ -204,10 +204,12 @@ jobs:
     if: needs.decide.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      # Keep the signing helper with this workflow even when republishing
+      # artifacts built from a different, manually selected version tag.
+      - name: Checkout release tooling
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.decide.outputs.version_tag }}
+          persist-credentials: false
 
       - name: Download Linux artifacts
         uses: actions/download-artifact@v4
@@ -238,6 +240,30 @@ jobs:
             -exec cp {} dist/packages/ \;
           ls -lh libchttpx-dev.tar.gz libchttpx-macos-*.tar.gz dist/packages
 
+      - name: Checkout APT repository
+        uses: actions/checkout@v4
+        with:
+          ref: packages
+          path: .apt-repository
+          fetch-depth: 0
+
+      - name: Stage Debian package
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg
+          pool=.apt-repository/apt/pool/main/l/libchttpx
+          mkdir -p "$pool"
+          cp dist/packages/libchttpx-dev_*_amd64.deb "$pool/"
+
+      - name: Sign and verify APT metadata
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+        run: bash packaging/apt-repository.sh sign .apt-repository/apt
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -260,10 +286,28 @@ jobs:
 
             ```bash
             # Debian / Ubuntu (APT repository)
-            curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.sources \
-              | sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null
+            export APT_SIGNING_FINGERPRINT="${{ vars.APT_SIGNING_FINGERPRINT }}"
+            (
+            set -euo pipefail
+            key=$(mktemp)
+            trap 'rm -f -- "$key"' EXIT
+            curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.gpg -o "$key"
+            actual=$(gpg --batch --with-colons --show-keys "$key" | awk -F: '$1=="pub"{k=1} k && $1=="fpr"{print $10; k=0}')
+            expected=${APT_SIGNING_FINGERPRINT:?Set the fingerprint from the release}
+            [[ -n "$actual" && "$actual" == "${expected^^}" ]] || exit 1
+            sudo install -d -m 0755 /etc/apt/keyrings
+            sudo install -m 0644 "$key" /etc/apt/keyrings/libchttpx.gpg
+            sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null <<'EOF'
+            Types: deb
+            URIs: https://netcorelink.github.io/libchttpx/apt
+            Suites: stable
+            Components: main
+            Architectures: amd64
+            Signed-By: /etc/apt/keyrings/libchttpx.gpg
+            EOF
             sudo apt update
             sudo apt install libchttpx-dev
+            )
 
             # Fedora / RHEL
             sudo dnf install ./libchttpx-dev-*.rpm
@@ -284,59 +328,14 @@ jobs:
             curl -s https://raw.githubusercontent.com/netcorelink/libchttpx/main/scripts/install.sh | sudo sh
             ```
 
-      - name: Checkout APT repository
-        uses: actions/checkout@v4
-        with:
-          ref: packages
-          path: .apt-repository
-          fetch-depth: 0
-
-      - name: Publish Debian package to APT repository
+      - name: Publish signed APT repository
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.decide.outputs.version_tag }}
         run: |
           set -euo pipefail
-
           VERSION="${RELEASE_TAG#v}"
-          DEB_PACKAGE="$(find dist/packages -maxdepth 1 -type f -name 'libchttpx-dev_*_amd64.deb' -print -quit)"
-
-          if [ -z "${DEB_PACKAGE}" ]; then
-            echo "Debian package was not found in dist/packages." >&2
-            exit 1
-          fi
-
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils
-
           REPO="${GITHUB_WORKSPACE}/.apt-repository"
-          POOL="${REPO}/apt/pool/main/l/libchttpx"
-          INDEX="${REPO}/apt/dists/stable/main/binary-amd64"
-
-          mkdir -p "${POOL}" "${INDEX}"
-          cp "${DEB_PACKAGE}" "${POOL}/"
-
-          (
-            cd "${REPO}/apt"
-
-            dpkg-scanpackages --arch amd64 pool /dev/null \
-              > dists/stable/main/binary-amd64/Packages
-
-            gzip -9c dists/stable/main/binary-amd64/Packages \
-              > dists/stable/main/binary-amd64/Packages.gz
-
-            apt-ftparchive \
-              -o APT::FTPArchive::Release::Origin="netcorelink" \
-              -o APT::FTPArchive::Release::Label="libchttpx" \
-              -o APT::FTPArchive::Release::Suite="stable" \
-              -o APT::FTPArchive::Release::Codename="stable" \
-              -o APT::FTPArchive::Release::Architectures="amd64" \
-              -o APT::FTPArchive::Release::Components="main" \
-              -o APT::FTPArchive::Release::Description="libchttpx APT repository" \
-              release dists/stable \
-              > dists/stable/Release
-          )
-
           printf '%s\n' "${RELEASE_TAG}" > "${REPO}/publish/version.txt"
 
           cd "${REPO}"

@@ -28,14 +28,30 @@
 
 ### Debian / Ubuntu через APT (рекомендуется)
 
-Для Debian/Ubuntu на **amd64** репозиторий libchttpx нужно добавить один раз:
+Для Debian/Ubuntu **amd64** установите `curl` и `gnupg`. Возьмите полный отпечаток ключа из проверенного [релиза](https://github.com/netcorelink/libchttpx/releases) с подписанным репозиторием и задайте его в переменной `APT_SIGNING_FINGERPRINT` без пробелов. Выполните в Bash команды ниже. Они заменят старую запись источника и привяжут ключ к репозиторию libchttpx.
 
 ```bash
-curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.sources \
-  | sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null
-
+(
+set -euo pipefail
+key=$(mktemp)
+trap 'rm -f -- "$key"' EXIT
+curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.gpg -o "$key"
+actual=$(gpg --batch --with-colons --show-keys "$key" | awk -F: '$1=="pub"{k=1} k && $1=="fpr"{print $10; k=0}')
+expected=${APT_SIGNING_FINGERPRINT:?Set the fingerprint from the release}
+[[ -n "$actual" && "$actual" == "${expected^^}" ]] || exit 1
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo install -m 0644 "$key" /etc/apt/keyrings/libchttpx.gpg
+sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://netcorelink.github.io/libchttpx/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/libchttpx.gpg
+EOF
 sudo apt update
 sudo apt install libchttpx-dev
+)
 ```
 
 После этого новые версии libchttpx устанавливаются обычным обновлением APT:
@@ -54,11 +70,10 @@ sudo apt remove libchttpx-dev
 Удалить сам репозиторий из системы:
 
 ```bash
-sudo rm /etc/apt/sources.list.d/libchttpx.sources
+sudo rm /etc/apt/sources.list.d/libchttpx.sources /etc/apt/keyrings/libchttpx.gpg
 sudo apt update
 ```
 
-Сейчас репозиторий использует `Trusted: yes`, поэтому отдельный GPG-ключ добавлять не требуется. Позже репозиторий можно перевести на подпись пакетов.
 
 После установки приложение можно собрать через `pkg-config`:
 

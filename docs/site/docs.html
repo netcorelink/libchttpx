@@ -50,11 +50,27 @@
           <div class="code-card-header">
             <button class="copy-button" type="button" data-copy-target="install-code">Copy</button>
           </div>
-          <pre id="install-code"><code>curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.sources \
-  | sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null
-
+          <pre id="install-code"><code>(
+set -euo pipefail
+key=$(mktemp)
+trap 'rm -f -- "$key"' EXIT
+curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.gpg -o "$key"
+actual=$(gpg --batch --with-colons --show-keys "$key" | awk -F: '$1=="pub"{k=1} k &amp;&amp; $1=="fpr"{print $10; k=0}')
+expected=${APT_SIGNING_FINGERPRINT:?Set the fingerprint from the release}
+[[ -n "$actual" &amp;&amp; "$actual" == "${expected^^}" ]] || exit 1
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo install -m 0644 "$key" /etc/apt/keyrings/libchttpx.gpg
+sudo tee /etc/apt/sources.list.d/libchttpx.sources &gt;/dev/null &lt;&lt;'EOF'
+Types: deb
+URIs: https://netcorelink.github.io/libchttpx/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/libchttpx.gpg
+EOF
 sudo apt update
-sudo apt install libchttpx-dev</code></pre>
+sudo apt install libchttpx-dev
+)</code></pre>
         </div>
 
         <p>After that, future versions are installed through the normal APT update flow:</p>
@@ -64,7 +80,7 @@ sudo apt upgrade</code></pre>
         <p>To remove libchttpx:</p>
         <pre id="remove-code"><code>sudo apt remove libchttpx-dev</code></pre>
 
-        <p class="notice">The APT repository currently targets Debian/Ubuntu on <code>amd64</code> and uses <code>Trusted: yes</code>, so there is no separate GPG-key setup. Package signing can be added later.</p>
+        <p class="notice">On Debian or Ubuntu amd64, set <code>APT_SIGNING_FINGERPRINT</code> to the primary key fingerprint from a verified release with signed repository metadata before running the Bash commands. The commands replace any previous source entry and restrict this key to libchttpx.</p>
 
         <h3>Build from source</h3>
         <p>If you do not want to use the APT repository, the existing source installation remains available.</p>

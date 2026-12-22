@@ -10,6 +10,14 @@ permissions:
   contents: read
 
 jobs:
+  apt:
+    name: Signed APT repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg
+      - run: bash tests/test_apt.sh
+
   style:
     name: Format and public naming
     runs-on: ubuntu-latest

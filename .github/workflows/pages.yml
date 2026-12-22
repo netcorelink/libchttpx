@@ -50,6 +50,11 @@ jobs:
             cp "$readme" "docs/site/content/${module_name}.md"
           done
 
+      - name: Verify the signed package repository
+        env:
+          APT_SIGNING_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+        run: bash packaging/apt-repository.sh verify .package-repository/apt
+
       - name: Add APT repository to site
         shell: bash
         run: |
