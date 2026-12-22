@@ -36,6 +36,7 @@ jobs:
         id: plan
         shell: python
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           INPUT_TAG: ${{ github.event.inputs.tag || '' }}
@@ -99,6 +100,20 @@ jobs:
               raise SystemExit(0)
 
           latest_tag = max(tags, key=lambda tag: tags[tag]) if tags else None
+          # A runner fix can retry an unpublished tag without bumping the
+          # library version. Never replace an existing release or move a tag.
+          if latest_tag and git("merge-base", "HEAD", latest_tag) == git("rev-list", "-1", latest_tag):
+              changed = set(git("diff", "--name-only", latest_tag, "HEAD").splitlines())
+              if changed <= {".github/workflows/ci.yml", ".github/workflows/release.yml"}:
+                  releases = subprocess.check_output([
+                      "gh", "api", "--paginate", "repos/{owner}/{repo}/releases?per_page=100",
+                      "--jq", ".[].tag_name",
+                  ], text=True)
+                  published = latest_tag in releases.splitlines()
+                  print(f"Workflow-only update for {latest_tag}, already published = {published}")
+                  write("false" if published else "true", latest_tag)
+                  raise SystemExit(0)
+
           latest = tags[latest_tag] if latest_tag else (0, 0, 0)
           revision_range = f"{latest_tag}..HEAD" if latest_tag else "HEAD"
           log = git("log", revision_range, "--format=%s%x1f%b%x1e")
@@ -176,7 +191,9 @@ jobs:
   build-macos:
     needs: decide
     if: needs.decide.outputs.should_release == 'true'
-    runs-on: macos-15
+    # The build script sets -arch and the deployment target per variant.
+    # Both builds can run on Intel when the hosted ARM pool is saturated.
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -192,6 +209,19 @@ jobs:
         with:
           version: ${{ needs.decide.outputs.version_tag }}
           variant: ${{ matrix.variant }}
+
+      - name: Verify the packaged architecture
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          archive="libchttpx-macos-${VARIANT}"
+          tar -xzf "dist/macos/${archive}.tar.gz" -C "$RUNNER_TEMP"
+          arch="${VARIANT#*-}"
+          for library in "$RUNNER_TEMP/$archive"/lib/*.dylib; do
+            lipo "$library" -verify_arch "$arch"
+          done
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
