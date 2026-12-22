@@ -240,6 +240,13 @@ int main(void)
 
     chttpx_runtime_metrics_t runtime_metrics;
     assert(cHTTPX_ServerRuntimeMetrics(server, &runtime_metrics) == cHTTPX_OK);
+    /* The peer may receive DATA just before the worker records completion. */
+    for (unsigned i = 0; i < 1000 && runtime_metrics.completed_jobs_total < expected_requests; ++i)
+    {
+        struct timespec pause = {.tv_nsec = 1000000};
+        nanosleep(&pause, NULL);
+        assert(cHTTPX_ServerRuntimeMetrics(server, &runtime_metrics) == cHTTPX_OK);
+    }
     assert(runtime_metrics.completed_jobs_total >= expected_requests);
     assert(runtime_metrics.rejected_jobs_total == 0);
 

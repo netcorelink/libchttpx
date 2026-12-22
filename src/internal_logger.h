@@ -25,6 +25,15 @@ extern "C"
  *   macOS:  ~/Library/Logs/libchttpx  (fallback /tmp/libchttpx)
  */
 
+#if defined(__GNUC__)
+#pragma GCC visibility push(hidden)
+#endif
+void _chttpx_log_start(void);
+void _chttpx_log_stop(void);
+#if defined(__GNUC__)
+#pragma GCC visibility pop
+#endif
+
 void _chttpx_sys_log_error(const char* fmt, ...);
 void _chttpx_sys_log_info(const char* fmt, ...);
 void _chttpx_sys_log_debug(const char* fmt, ...);

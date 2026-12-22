@@ -17,6 +17,15 @@ typedef struct
     uint64_t queued_at_ns;
 } chttpx_worker_job_t;
 
+/* A wait record lives on its worker's stack. The pool mutex protects both
+ * the idle list and each worker's membership, including spurious wakeups. */
+typedef struct worker_waiter
+{
+    pthread_cond_t ready;
+    bool waiting;
+    struct worker_waiter* next;
+} worker_waiter_t;
+
 struct chttpx_worker_pool
 {
     thread_t threads[CHTTPX_WORKER_THREADS];
@@ -38,7 +47,7 @@ struct chttpx_worker_pool
     void* context;
 
     pthread_mutex_t mutex;
-    pthread_cond_t ready;
+    worker_waiter_t* idle;
 };
 
 /**
@@ -76,65 +85,26 @@ static void pool_unlock(chttpx_worker_pool_t* pool)
     pthread_mutex_unlock(&pool->mutex);
 }
 
-/**
- * Wait on the worker pool condition variable.
- *
- * @param pool Worker pool to operate on.
- */
-static void pool_wait(chttpx_worker_pool_t* pool)
+/* Jobs remain FIFO. Prefer the most recently idle worker so a small
+ * number of active connections can reuse hot stacks and allocator caches. */
+static void pool_wait(chttpx_worker_pool_t* pool, worker_waiter_t* worker)
 {
-    pthread_cond_wait(&pool->ready, &pool->mutex);
+    worker->next = pool->idle;
+    pool->idle = worker;
+    worker->waiting = true;
+    while (worker->waiting)
+        pthread_cond_wait(&worker->ready, &pool->mutex);
 }
 
-/**
- * Wake one worker thread.
- *
- * @param pool Worker pool to operate on.
- */
 static void pool_signal(chttpx_worker_pool_t* pool)
 {
-    pthread_cond_signal(&pool->ready);
-}
-
-/**
- * Wake all worker threads.
- *
- * @param pool Worker pool to operate on.
- */
-static void pool_broadcast(chttpx_worker_pool_t* pool)
-{
-    pthread_cond_broadcast(&pool->ready);
-}
-
-/**
- * Initialize worker pool mutex and condition variable.
- *
- * @param pool Worker pool to operate on.
- * @return Zero on success or a negative error code.
- */
-static int pool_sync_init(chttpx_worker_pool_t* pool)
-{
-    if (pthread_mutex_init(&pool->mutex, NULL) != 0)
-        return -1;
-
-    if (pthread_cond_init(&pool->ready, NULL) != 0)
+    worker_waiter_t* worker = pool->idle;
+    if (worker)
     {
-        pthread_mutex_destroy(&pool->mutex);
-        return -1;
+        pool->idle = worker->next;
+        worker->waiting = false;
+        pthread_cond_signal(&worker->ready);
     }
-
-    return 0;
-}
-
-/**
- * Destroy worker pool synchronization objects.
- *
- * @param pool Worker pool to operate on.
- */
-static void pool_sync_destroy(chttpx_worker_pool_t* pool)
-{
-    pthread_cond_destroy(&pool->ready);
-    pthread_mutex_destroy(&pool->mutex);
 }
 
 /**
@@ -144,12 +114,12 @@ static void pool_sync_destroy(chttpx_worker_pool_t* pool)
  * @param job Output job removed from the queue head.
  * @return True when a job was dequeued, false when the pool is stopping.
  */
-static bool worker_take(chttpx_worker_pool_t* pool, chttpx_worker_job_t* job)
+static bool worker_take(chttpx_worker_pool_t* pool, worker_waiter_t* worker, chttpx_worker_job_t* job)
 {
     pool_lock(pool);
 
     while (pool->queue_count == 0 && !pool->stopping)
-        pool_wait(pool);
+        pool_wait(pool, worker);
 
     if (pool->queue_count == 0 && pool->stopping)
     {
@@ -158,7 +128,6 @@ static bool worker_take(chttpx_worker_pool_t* pool, chttpx_worker_job_t* job)
     }
 
     *job = pool->queue[pool->queue_head];
-    memset(&pool->queue[pool->queue_head], 0, sizeof(pool->queue[pool->queue_head]));
     pool->queue_head = (pool->queue_head + 1) % pool->queue_capacity;
     pool->queue_count--;
     pool->active_workers++;
@@ -180,12 +149,13 @@ static bool worker_take(chttpx_worker_pool_t* pool, chttpx_worker_job_t* job)
 static void* worker_main(void* argument)
 {
     chttpx_worker_pool_t* pool = argument;
+    worker_waiter_t worker = {.ready = PTHREAD_COND_INITIALIZER};
 
     for (;;)
     {
         chttpx_worker_job_t job;
 
-        if (!worker_take(pool, &job))
+        if (!worker_take(pool, &worker, &job))
             break;
 
         pool->execute(job.data, pool->context);
@@ -199,6 +169,7 @@ static void* worker_main(void* argument)
         pool_unlock(pool);
     }
 
+    pthread_cond_destroy(&worker.ready);
     return NULL;
 }
 
@@ -237,7 +208,7 @@ int _chttpx_worker_pool_create(chttpx_worker_pool_t** pool, size_t queue_capacit
     created->execute = execute;
     created->context = context;
 
-    if (pool_sync_init(created) != 0)
+    if (pthread_mutex_init(&created->mutex, NULL) != 0)
     {
         free(created->queue);
         free(created);
@@ -254,7 +225,7 @@ int _chttpx_worker_pool_create(chttpx_worker_pool_t** pool, size_t queue_capacit
             for (size_t j = 0; j < created->threads_started; j++)
                 _thread_join(created->threads[j]);
 
-            pool_sync_destroy(created);
+            pthread_mutex_destroy(&created->mutex);
             free(created->queue);
             free(created);
             return -1;
@@ -310,7 +281,8 @@ void _chttpx_worker_stop(chttpx_worker_pool_t* pool)
 
     pool_lock(pool);
     pool->stopping = true;
-    pool_broadcast(pool);
+    while (pool->idle)
+        pool_signal(pool);
     pool_unlock(pool);
 }
 
@@ -329,7 +301,7 @@ void _chttpx_worker_pool_destroy(chttpx_worker_pool_t* pool)
     for (size_t i = 0; i < pool->threads_started; i++)
         _thread_join(pool->threads[i]);
 
-    pool_sync_destroy(pool);
+    pthread_mutex_destroy(&pool->mutex);
     free(pool->queue);
     free(pool);
 }

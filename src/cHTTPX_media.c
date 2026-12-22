@@ -124,6 +124,22 @@ static FILE* create_temporary_file(char* path, size_t path_size)
     return file;
 }
 
+/* Capacity starts at one and doubles whenever the current count fills it. */
+static void* grow_items(chttpx_request_t* req, void* items, size_t count, size_t width)
+{
+    if (count && (count & (count - 1)))
+        return items;
+    if (count > SIZE_MAX / width / 2)
+        return NULL;
+    void* grown = cHTTPX_Alloc(req, width * (count ? count * 2 : 1));
+    if (grown && items)
+    {
+        memcpy(grown, items, count * width);
+        free(cHTTPX_Detach(req, items));
+    }
+    return grown;
+}
+
 /**
  * Track file.
  *
@@ -137,14 +153,9 @@ static FILE* create_temporary_file(char* path, size_t path_size)
  */
 static int track_file(chttpx_request_t* req, const char* path, const char* field_name, const char* original_name, const char* content_type, size_t size)
 {
-    chttpx_file_t* files = cHTTPX_Alloc(req, sizeof(*files) * (req->files_count + 1));
+    chttpx_file_t* files = grow_items(req, req->files, req->files_count, sizeof(*files));
     if (!files)
         return 0;
-    if (req->files)
-    {
-        memcpy(files, req->files, sizeof(*files) * req->files_count);
-        free(cHTTPX_Detach(req, req->files));
-    }
     req->files = files;
 
     char* owned_path = strdup(path);
@@ -180,14 +191,9 @@ static int track_file(chttpx_request_t* req, const char* path, const char* field
  */
 static int add_form_value(chttpx_request_t* req, const char* name, size_t name_size, const char* value, size_t value_size, bool decode)
 {
-    chttpx_query_t* values = cHTTPX_Alloc(req, sizeof(*values) * (req->form_values_count + 1));
+    chttpx_query_t* values = grow_items(req, req->form_values, req->form_values_count, sizeof(*values));
     if (!values)
         return 0;
-    if (req->form_values)
-    {
-        memcpy(values, req->form_values, sizeof(*values) * req->form_values_count);
-        free(cHTTPX_Detach(req, req->form_values));
-    }
     req->form_values = values;
 
     char* owned_name = cHTTPX_Alloc(req, name_size + 1);
@@ -199,16 +205,9 @@ static int add_form_value(chttpx_request_t* req, const char* name, size_t name_s
     memcpy(owned_value, value, value_size);
     owned_value[value_size] = '\0';
 
-    if (decode)
-    {
-        char* decoded_name = cHTTPX_Alloc(req, name_size + 1);
-        char* decoded_value = cHTTPX_Alloc(req, value_size + 1);
-        if (!decoded_name || !decoded_value || !cHTTPX_UrlDecode(decoded_name, name_size + 1, owned_name, true) ||
-            !cHTTPX_UrlDecode(decoded_value, value_size + 1, owned_value, true))
-            return 0;
-        owned_name = decoded_name;
-        owned_value = decoded_value;
-    }
+    if (decode && (!cHTTPX_UrlDecode(owned_name, name_size + 1, owned_name, true) ||
+                   !cHTTPX_UrlDecode(owned_value, value_size + 1, owned_value, true)))
+        return 0;
 
     values[req->form_values_count].name = owned_name;
     values[req->form_values_count].value = owned_value;

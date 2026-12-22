@@ -456,8 +456,34 @@ static void test_helpers(void)
 }
 
 /** Runs core unit tests for request parsing, binding, and routing helpers. */
+static void test_many_form_values(void)
+{
+    chttpx_request_t req = {0};
+    strcpy(req.content_type, cHTTPX_CTYPE_FORM);
+    unsigned char body[] = "a=one+two&b=x%3Dy&c=3&d=4&e=5&f=6&g=7&h=8&n%26m=%2B";
+    req.body = body;
+    req.body_size = sizeof(body) - 1;
+    _parse_media(&req, NULL, 0);
+    assert(!req._parse_status && req.form_values_count == 9);
+    assert(!strcmp(cHTTPX_FormValue(&req, "a"), "one two"));
+    assert(!strcmp(cHTTPX_FormValue(&req, "b"), "x=y"));
+    assert(!strcmp(cHTTPX_FormValue(&req, "n&m"), "+"));
+    cHTTPX_RequestCleanup(&req);
+
+    char big[1024];
+    memset(big, 'x', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    chttpx_response_t res = cHTTPX_ResHtml(200, "[%s]", big);
+    assert(res.body_size == sizeof(big) + 1 && res.body[0] == '[' && res.body[res.body_size - 1] == ']');
+    cHTTPX_ResponseCleanup(&res);
+    res = cHTTPX_ResMessage(200, big);
+    assert(res.body_size > sizeof(big) && strstr((const char*)res.body, big));
+    cHTTPX_ResponseCleanup(&res);
+}
+
 int main(void)
 {
+    test_many_form_values();
     test_request_lifecycle();
     test_request_internal_indexes();
     test_typed_values();

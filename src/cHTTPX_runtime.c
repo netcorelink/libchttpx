@@ -7,6 +7,7 @@
 #include "cHTTPX_metrics.h"
 #include "cHTTPX_tls.h"
 #include "cHTTPX_http2.h"
+#include "cHTTPX_internal.h"
 #include "cHTTPX_utils.h"
 #include "internal_logger.h"
 
@@ -64,6 +65,8 @@ typedef struct chttpx_connection
     void* tls_session;
     chttpx_connection_state_t state;
     bool http2;
+    chttpx_h2_server_t* session;
+    char client_ip[sizeof(((chttpx_request_t*)0)->client_ip)];
     char* headers;
     size_t header_size;
     size_t header_capacity;
@@ -101,6 +104,7 @@ typedef struct chttpx_runtime
     chttpx_serv_t* server;
     chttpx_event_loop_t* event_loop;
     chttpx_worker_pool_t* worker_pool;
+    chttpx_route_index_t* routes;
     bool stopping;
     bool shutdown_started;
     bool listener_registered;
@@ -108,6 +112,12 @@ typedef struct chttpx_runtime
     chttpx_connection_t* completions;
     chttpx_connection_t* connections;
 } chttpx_runtime_t;
+
+chttpx_route_index_t** _chttpx_runtime_routes(chttpx_serv_t* server)
+{
+    chttpx_runtime_t* runtime = server->runtime_state;
+    return runtime ? &runtime->routes : NULL;
+}
 
 /**
  * Return whether the runtime shutdown flag is set.
@@ -129,32 +139,6 @@ static bool runtime_is_stopping(chttpx_runtime_t* runtime)
 static bool socket_valid(chttpx_socket_t fd)
 {
     return fd >= 0;
-}
-
-/**
- * Restore blocking mode and socket timeouts on a connection.
- *
- * @param connection Active client connection managed by the runtime.
- * @return Zero on success or a negative error code.
- */
-static int connection_set_blocking(chttpx_connection_t* connection)
-{
-    if (!connection)
-        return -1;
-
-    int flags = fcntl(connection->fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(connection->fd, F_SETFL, flags & ~O_NONBLOCK) != 0)
-        return -1;
-
-    struct timeval timeout = {.tv_usec = 0};
-    timeout.tv_sec = connection->server->read_timeout_sec;
-    if (setsockopt(connection->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
-        return -1;
-    timeout.tv_sec = connection->server->write_timeout_sec;
-    if (setsockopt(connection->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
-        return -1;
-
-    return 0;
 }
 
 /**
@@ -253,7 +237,8 @@ static void runtime_worker_execute(void* job, void* context)
     if (runtime_is_stopping(runtime))
         connection->worker_result = cHTTPX_ERR_STATE;
     else if (connection->http2)
-        connection->worker_result = _chttpx_http2_serve(connection->server, connection->fd, connection->tls_session);
+        connection->worker_result = _chttpx_http2_step(&connection->session, connection->server, connection->fd,
+                                                        connection->tls_session, connection->client_ip);
     else
     {
         unsigned char* body = connection->body;
@@ -261,10 +246,10 @@ static void runtime_worker_execute(void* job, void* context)
         connection->body = NULL;
         connection->body_stream = NULL;
 
-        connection->worker_result = _chttpx_execute_prefetched(connection->server, connection->fd, connection->tls_session,
+        connection->worker_result = _chttpx_execute_http1(connection->server, connection->fd, connection->tls_session,
                                                                connection->headers, connection->header_end, body, connection->body_size,
                                                                stream, connection->content_length, NULL,
-                                                               &connection->write_buffer, &connection->write_size);
+                                                               &connection->write_buffer, &connection->write_size, connection->client_ip);
 
         free(connection->headers);
         connection->headers = NULL;
@@ -312,6 +297,7 @@ static void connection_close(chttpx_runtime_t* runtime, chttpx_connection_t* con
 
     STDDEBUG("client disconnected fd=%d server=%s", connection->fd, connection->server && connection->server->name ? connection->server->name : "-");
 
+    _chttpx_http2_destroy(connection->session);
     _chttpx_tls_session_close(connection->tls_session);
     connection->tls_session = NULL;
 
@@ -790,12 +776,6 @@ static int connection_submit(chttpx_runtime_t* runtime, chttpx_connection_t* con
     }
 
     _chttpx_event_del(runtime->event_loop, connection->fd);
-    if (connection->http2 && connection_set_blocking(connection) != 0)
-    {
-        connection_close(runtime, connection);
-        return 0;
-    }
-
     connection->state = CHTTPX_CONN_PROCESSING;
     connection_touch(connection);
     if (!_chttpx_worker_submit(runtime->worker_pool, connection))
@@ -1123,7 +1103,24 @@ static void drain_completions(chttpx_runtime_t* runtime)
         chttpx_connection_t* next = connection->completion_next;
         connection->completion_next = NULL;
 
-        if (connection->http2 || runtime_is_stopping(runtime) || connection->worker_result != cHTTPX_OK || !connection->write_buffer)
+        int result = connection->worker_result;
+        if (runtime_is_stopping(runtime))
+            connection_close(runtime, connection);
+        else if (connection->http2 && result == CHTTPX_H2_RESCHEDULE)
+        {
+            connection_touch(connection);
+            if (!_chttpx_worker_submit(runtime->worker_pool, connection))
+                connection_close(runtime, connection);
+        }
+        else if (connection->http2 && (result == CHTTPX_IO_WANT_READ || result == CHTTPX_IO_WANT_WRITE))
+        {
+            connection->state = CHTTPX_CONN_HTTP2_READY;
+            connection_touch(connection);
+            uint32_t interest = result == CHTTPX_IO_WANT_WRITE ? CHTTPX_EVENT_WRITE : CHTTPX_EVENT_READ;
+            if (_chttpx_event_add(runtime->event_loop, connection->fd, interest, connection) != 0)
+                connection_close(runtime, connection);
+        }
+        else if (connection->http2 || result != cHTTPX_OK || !connection->write_buffer)
             connection_close(runtime, connection);
         else
         {
@@ -1190,7 +1187,8 @@ static void accept_connections(chttpx_runtime_t* runtime)
         runtime->connections = connection;
         __atomic_fetch_add(&server->current_clients, 1, __ATOMIC_SEQ_CST);
         _chttpx_metrics_connection_opened(server);
-        STDINFO("client connected fd=%d ip=%s server=%s", fd, cHTTPX_ClientInetIP(fd), server->name ? server->name : "-");
+        snprintf(connection->client_ip, sizeof(connection->client_ip), "%s", cHTTPX_ClientInetIP(fd));
+        STDINFO("client connected fd=%d ip=%s server=%s", fd, connection->client_ip, server->name ? server->name : "-");
 
         int tls_result = _chttpx_tls_accept_begin(server, fd, &connection->tls_session);
         if (tls_result != cHTTPX_OK)
@@ -1214,6 +1212,11 @@ static void accept_connections(chttpx_runtime_t* runtime)
         {
             connection->http2 = _chttpx_tls_is_http2(connection->tls_session) != 0;
             connection->state = connection->http2 ? CHTTPX_CONN_HTTP2_READY : CHTTPX_CONN_READING_HEADERS;
+            if (connection->http2)
+            {
+                connection_submit(runtime, connection);
+                continue;
+            }
             if (_chttpx_event_add(runtime->event_loop, fd, CHTTPX_EVENT_READ, connection) != 0)
                 connection_close(runtime, connection);
             continue;
@@ -1252,7 +1255,8 @@ static void scan_timeouts(chttpx_runtime_t* runtime)
         chttpx_connection_t* next = connection->next;
         if (connection->state != CHTTPX_CONN_PROCESSING)
         {
-            uint16_t timeout = connection->state == CHTTPX_CONN_WRITING ? connection->server->write_timeout_sec : connection->server->read_timeout_sec;
+            uint16_t timeout = (connection->state == CHTTPX_CONN_WRITING || (connection->http2 && connection->worker_result == CHTTPX_IO_WANT_WRITE))
+                ? connection->server->write_timeout_sec : connection->server->read_timeout_sec;
             if (connection->server->idle_timeout_sec && (!timeout || connection->server->idle_timeout_sec < timeout))
                 timeout = connection->server->idle_timeout_sec;
             if (timeout && now - connection->last_activity_ms >= (uint64_t)timeout * 1000ULL)
@@ -1326,6 +1330,7 @@ int _chttpx_runtime_init(chttpx_serv_t* server)
         goto error;
 
     server->runtime_state = runtime;
+    _chttpx_log_start();
     STDINFO("runtime ready server=%s max_clients=%u", server->name ? server->name : "-", (unsigned)server->max_clients);
     return cHTTPX_OK;
 
@@ -1388,7 +1393,11 @@ void _chttpx_runtime_listen(chttpx_serv_t* server)
 
             int alive = 1;
             if (connection->state == CHTTPX_CONN_TLS)
+            {
                 alive = connection_tls_step(runtime, connection);
+                if (alive && connection->state == CHTTPX_CONN_HTTP2_READY)
+                    alive = connection_submit(runtime, connection);
+            }
             else if (connection->state == CHTTPX_CONN_PROTOCOL)
             {
                 alive = connection_detect_protocol(runtime, connection);
@@ -1474,6 +1483,8 @@ void _chttpx_runtime_cleanup(chttpx_serv_t* server)
 
     _chttpx_event_destroy(runtime->event_loop);
     sync_destroy(runtime);
+    free(runtime->routes);
     free(runtime);
     server->runtime_state = NULL;
+    _chttpx_log_stop();
 }

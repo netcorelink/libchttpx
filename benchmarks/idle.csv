@@ -1,0 +1,11 @@
+round,revision,clients,readable_after_300ms,busy_workers,queue_depth
+1,main,40,32,32,8
+1,branch,40,40,0,0
+2,branch,40,40,0,0
+2,main,40,32,32,8
+3,main,40,32,32,8
+3,branch,40,40,0,0
+4,branch,40,40,0,0
+4,main,40,32,32,8
+5,main,40,32,32,8
+5,branch,40,40,0,0

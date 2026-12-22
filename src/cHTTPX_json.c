@@ -228,17 +228,33 @@ int cHTTPX_JsonArrayChild(chttpx_json_t* json, chttpx_json_t* child)
     return array_add(json, child->value);
 }
 
+/* Write short JSON directly into a free()-compatible response buffer.
+ * Custom cJSON hooks still own any fallback string allocated by cJSON. */
+static char* print_json(const cJSON* object)
+{
+    char* buffer = malloc(512);
+    if (buffer && cJSON_PrintPreallocated((cJSON*)object, buffer, 512, 0))
+        return buffer;
+    free(buffer);
+    char* text = cJSON_PrintUnformatted(object);
+    if (!text)
+        return NULL;
+    buffer = strdup(text);
+    cJSON_free(text);
+    return buffer;
+}
+
 /** @copydoc cHTTPX_ResJsonObject */
 chttpx_response_t cHTTPX_ResJsonObject(uint16_t status, chttpx_json_t* json)
 {
     if (!json || !json->value)
         return cHTTPX_ResError(cHTTPX_StatusInternalServerError, "failed to serialize JSON");
-    char* text = cJSON_PrintUnformatted(json->value);
+    char* text = print_json(json->value);
     if (!text)
         return cHTTPX_ResError(cHTTPX_StatusInternalServerError, "failed to serialize JSON");
-    chttpx_response_t response = cHTTPX_ResBinary(status, cHTTPX_CTYPE_JSON, (const unsigned char*)text, strlen(text));
-    cJSON_free(text);
-    return response;
+    return (chttpx_response_t){.status = status, .content_type = cHTTPX_CTYPE_JSON,
+                               .body = (const unsigned char*)text, .body_size = strlen(text),
+                               .body_ownership = cHTTPX_BODY_OWNED};
 }
 
 /**
@@ -255,13 +271,13 @@ static chttpx_response_t json_named_response(uint16_t status, const char* name, 
     if (!object)
         return cHTTPX_ResJson(cHTTPX_StatusInternalServerError, "{\"error\":\"internal server error\"}");
     cJSON_AddStringToObject(object, name, message ? message : "");
-    char* text = cJSON_PrintUnformatted(object);
+    char* text = print_json(object);
     cJSON_Delete(object);
     if (!text)
         return cHTTPX_ResJson(cHTTPX_StatusInternalServerError, "{\"error\":\"internal server error\"}");
-    chttpx_response_t response = cHTTPX_ResBinary(status, cHTTPX_CTYPE_JSON, (const unsigned char*)text, strlen(text));
-    cJSON_free(text);
-    return response;
+    return (chttpx_response_t){.status = status, .content_type = cHTTPX_CTYPE_JSON,
+                               .body = (const unsigned char*)text, .body_size = strlen(text),
+                               .body_ownership = cHTTPX_BODY_OWNED};
 }
 
 /**

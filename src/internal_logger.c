@@ -28,6 +28,17 @@ static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_day_dir[512];
 static char g_day_stamp[16];
 static int g_ready = 0;
+static FILE* g_files[LOG_DEBUG + 1];
+
+static void close_files_locked(void)
+{
+    for (int i = 0; i <= LOG_DEBUG; ++i)
+    {
+        if (g_files[i])
+            fclose(g_files[i]);
+        g_files[i] = NULL;
+    }
+}
 
 #if defined(__APPLE__)
 #define CHTTPX_LOG_FALLBACK_BASE "/tmp/libchttpx"
@@ -105,9 +116,8 @@ static int resolve_base_dir(char* out, size_t out_size)
 /**
  * Refresh dated directory path when the calendar day changes.
  */
-static int refresh_day_dir_locked(void)
+static int refresh_day_dir_locked(time_t now)
 {
-    time_t now = time(NULL);
     struct tm local_tm;
     if (!localtime_r(&now, &local_tm))
         return -1;
@@ -130,6 +140,7 @@ static int refresh_day_dir_locked(void)
     if (ensure_dirs(g_day_dir) != 0)
         return -1;
 
+    close_files_locked();
     snprintf(g_day_stamp, sizeof(g_day_stamp), "%s", stamp);
     if (!g_ready)
     {
@@ -191,45 +202,143 @@ static const char* level_name(int level)
     }
 }
 
+/* Only the background writer keeps files open between messages. The
+ * synchronous path also works before startup and after the last shutdown. */
+static void write_record(int level, time_t now, const char* text, va_list* args)
+{
+    pthread_mutex_lock(&g_log_mutex);
+    if (refresh_day_dir_locked(now) == 0)
+    {
+        FILE* fp = g_files[level];
+        if (!fp)
+        {
+            char path[576];
+            snprintf(path, sizeof(path), "%s/%s", g_day_dir, level_file(level));
+            fp = fopen(path, "a");
+            if (!args)
+                g_files[level] = fp;
+        }
+        if (fp)
+        {
+            struct tm local_tm;
+            char timebuf[32] = "unknown-time";
+            if (localtime_r(&now, &local_tm))
+                strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &local_tm);
+            fprintf(fp, "%s [%s] ", timebuf, level_name(level));
+            if (args)
+                vfprintf(fp, text, *args);
+            else
+                fputs(text, fp);
+            fputc('\n', fp);
+            if (g_files[level])
+                fflush(fp);
+            else
+                fclose(fp);
+        }
+    }
+    pthread_mutex_unlock(&g_log_mutex);
+}
+
+typedef struct
+{
+    time_t time;
+    int level;
+    char text[512];
+} log_record_t;
+
+enum { LOG_CAPACITY = 256 };
+static log_record_t records[LOG_CAPACITY];
+static size_t head, count, users;
+static int running;
+static pthread_t writer;
+static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
+
+static void* log_worker(void* unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&queue_lock);
+    while (running || count)
+    {
+        if (!count)
+        {
+            pthread_cond_wait(&available, &queue_lock);
+            continue;
+        }
+        log_record_t record = records[head];
+        head = (head + 1) % LOG_CAPACITY;
+        count--;
+        pthread_mutex_unlock(&queue_lock);
+        write_record(record.level, record.time, record.text, NULL);
+        pthread_mutex_lock(&queue_lock);
+    }
+    pthread_mutex_unlock(&queue_lock);
+    return NULL;
+}
+
+void _chttpx_log_start(void)
+{
+    pthread_mutex_lock(&lifecycle);
+    if (++users == 1)
+    {
+        pthread_mutex_lock(&queue_lock);
+        running = pthread_create(&writer, NULL, log_worker, NULL) == 0;
+        pthread_mutex_unlock(&queue_lock);
+    }
+    pthread_mutex_unlock(&lifecycle);
+}
+
+void _chttpx_log_stop(void)
+{
+    pthread_mutex_lock(&lifecycle);
+    if (--users == 0)
+    {
+        pthread_mutex_lock(&queue_lock);
+        int join = running;
+        running = 0;
+        pthread_cond_signal(&available);
+        pthread_mutex_unlock(&queue_lock);
+        if (join)
+            pthread_join(writer, NULL);
+        pthread_mutex_lock(&g_log_mutex);
+        close_files_locked();
+        pthread_mutex_unlock(&g_log_mutex);
+    }
+    pthread_mutex_unlock(&lifecycle);
+}
+
 static void log_write(int level, const char* fmt, va_list args)
 {
     if (!fmt || level > g_log_level)
         return;
 
-    pthread_mutex_lock(&g_log_mutex);
-
-    if (refresh_day_dir_locked() != 0)
-    {
-        pthread_mutex_unlock(&g_log_mutex);
-        return;
-    }
-
-    char path[576];
-    snprintf(path, sizeof(path), "%s/%s", g_day_dir, level_file(level));
-
-    FILE* fp = fopen(path, "a");
-    if (!fp)
-    {
-        pthread_mutex_unlock(&g_log_mutex);
-        return;
-    }
-
     time_t now = time(NULL);
-    struct tm local_tm;
-
-    char timebuf[32];
-    
-    if (localtime_r(&now, &local_tm))
-        strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &local_tm);
-    else
-        snprintf(timebuf, sizeof(timebuf), "unknown-time");
-
-    fprintf(fp, "%s [%s] ", timebuf, level_name(level));
-    vfprintf(fp, fmt, args);
-    fputc('\n', fp);
-    fclose(fp);
-
-    pthread_mutex_unlock(&g_log_mutex);
+    va_list copy;
+    va_copy(copy, args);
+    if (level != LOG_ERROR)
+    {
+        pthread_mutex_lock(&queue_lock);
+        if (running && count < LOG_CAPACITY)
+        {
+            log_record_t* record = &records[(head + count) % LOG_CAPACITY];
+            int len = vsnprintf(record->text, sizeof(record->text), fmt, args);
+            if (len >= 0 && (size_t)len < sizeof(record->text))
+            {
+                record->level = level;
+                record->time = now;
+                if (++count == 1)
+                    pthread_cond_signal(&available);
+                pthread_mutex_unlock(&queue_lock);
+                va_end(copy);
+                return;
+            }
+        }
+        pthread_mutex_unlock(&queue_lock);
+    }
+    /* Preserve complete messages on overflow and report errors immediately. */
+    write_record(level, now, fmt, &copy);
+    va_end(copy);
 }
 
 void _chttpx_sys_log_error(const char* fmt, ...)

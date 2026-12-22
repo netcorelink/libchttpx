@@ -4,6 +4,7 @@
  * cHTTPX application runtime for managing multiple HTTP servers.
  */
 
+#include "cHTTPX_internal.h"
 #include "cHTTPX_app.h"
 
 #include "cHTTPX_cookies.h"
@@ -14,15 +15,9 @@
 #include "cHTTPX_tls.h"
 #include "cHTTPX_http2.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include <fcntl.h>
-#include <netdb.h>
-
-#define CHTTPX_CALL_TIMEOUT_SEC 30
 
 /**
  * Local server entry with optional listener thread.
@@ -42,6 +37,7 @@ typedef struct
     char* name;
     char* base_url;
     chttpx_tls_client_config_t tls;
+    chttpx_h2_client_t* idle;
 } chttpx_app_remote_t;
 
 /**
@@ -330,6 +326,11 @@ int cHTTPX_AppStart(chttpx_app_t* app)
 
     chttpx_app_server_t* items = app_servers(app);
 
+    /* Finish all indexes before any listener can dispatch a local call. */
+    for (size_t i = 0; i < app->_servers_count; ++i)
+        if (items[i].server)
+            _chttpx_index_routes(items[i].server);
+
     for (size_t i = 0; i < app->_servers_count; i++)
     {
         if (!items[i].server)
@@ -435,6 +436,7 @@ void cHTTPX_AppShutdown(chttpx_app_t* app)
     chttpx_app_remote_t* remote_items = app_remotes(app);
     for (size_t i = 0; i < app->_remotes_count; i++)
     {
+        _chttpx_http2_client_free(remote_items[i].idle);
         free(remote_items[i].name);
         free(remote_items[i].base_url);
         free_remote_tls_config(&remote_items[i].tls);
@@ -460,12 +462,6 @@ static void free_internal_request(chttpx_request_t* req)
     free(req->method);
     free(req->path);
     free(req->body);
-
-    for (size_t i = 0; i < req->query_count; i++)
-    {
-        free(req->query[i].name);
-        free(req->query[i].value);
-    }
 
     free(req->query);
 }
@@ -536,7 +532,12 @@ static int local_call(chttpx_request_t* source, chttpx_serv_t* target, const cha
     snprintf(internal.protocol, sizeof(internal.protocol), "INTERNAL/1.0");
 
     internal.headers_count = source->headers_count > MAX_HEADERS ? MAX_HEADERS : source->headers_count;
-    memcpy(internal.headers, source->headers, internal.headers_count * sizeof(chttpx_header_t));
+    for (size_t i = 0; i < internal.headers_count; ++i)
+    {
+        const chttpx_header_t* field = &source->headers[i];
+        memcpy(internal.headers[i].name, field->name, strnlen(field->name, sizeof(field->name)));
+        memcpy(internal.headers[i].value, field->value, strnlen(field->value, sizeof(field->value)));
+    }
 
     cHTTPX_HeaderSet(&internal, "Content-Type", internal.content_type);
 
@@ -548,7 +549,7 @@ static int local_call(chttpx_request_t* source, chttpx_serv_t* target, const cha
     if (query)
     {
         *query++ = '\0';
-        _parse_req_query(&internal, query);
+        _chttpx_query_inplace(&internal, query);
         if (internal._parse_status)
         {
             free_internal_request(&internal);
@@ -575,338 +576,6 @@ static int local_call(chttpx_request_t* source, chttpx_serv_t* target, const cha
 }
 
 /**
- * Parsed host, port, and path for remote HTTP calls.
- */
-typedef struct
-{
-    char host[256];
-    char port[16];
-    char base_path[CHTTPX_MAX_PATH];
-    bool tls;
-} chttpx_remote_url_t;
-
-/**
- * Parse http(s) URL pieces for legacy remote helpers.
- *
- * @param url URL string to parse.
- * @param parsed Output structure receiving parsed URL fields.
- * @return Zero on success or a negative error code.
- */
-static int parse_remote_url(const char* url, chttpx_remote_url_t* parsed)
-{
-    if (!url || !parsed)
-        return 0;
-
-    size_t scheme_size = 0;
-    bool tls = false;
-    if (strncmp(url, "http://", 7) == 0)
-        scheme_size = 7;
-    else if (strncmp(url, "https://", 8) == 0)
-    {
-        scheme_size = 8;
-        tls = true;
-    }
-    else
-        return 0;
-
-    memset(parsed, 0, sizeof(*parsed));
-    parsed->tls = tls;
-
-    const char* authority = url + scheme_size;
-    const char* slash = strchr(authority, '/');
-    const char* authority_end = slash ? slash : authority + strlen(authority);
-    const char* port_start = NULL;
-    const char* host_start = authority;
-    const char* host_end = authority_end;
-
-    if (authority < authority_end && *authority == '[')
-    {
-        const char* closing = memchr(authority, ']', (size_t)(authority_end - authority));
-        if (!closing)
-            return 0;
-        host_start = authority + 1;
-        host_end = closing;
-        if (closing + 1 < authority_end)
-        {
-            if (closing[1] != ':')
-                return 0;
-            port_start = closing + 2;
-        }
-    }
-    else
-    {
-        const char* colon = NULL;
-        for (const char* cursor = authority; cursor < authority_end; cursor++)
-            if (*cursor == ':')
-                colon = cursor;
-        if (colon)
-        {
-            host_end = colon;
-            port_start = colon + 1;
-        }
-    }
-
-    size_t host_size = (size_t)(host_end - host_start);
-    if (host_size == 0 || host_size >= sizeof(parsed->host))
-        return 0;
-
-    memcpy(parsed->host, host_start, host_size);
-    parsed->host[host_size] = '\0';
-
-    if (port_start)
-    {
-        size_t port_size = (size_t)(authority_end - port_start);
-        if (port_size == 0 || port_size >= sizeof(parsed->port))
-            return 0;
-        memcpy(parsed->port, port_start, port_size);
-        parsed->port[port_size] = '\0';
-    }
-    else
-        snprintf(parsed->port, sizeof(parsed->port), "%s", tls ? "443" : "80");
-
-    if (slash)
-        snprintf(parsed->base_path, sizeof(parsed->base_path), "%s", slash);
-
-    return 1;
-}
-
-/**
- * Return the last socket error code for the platform.
- * @return Zero on success or a negative error code.
- */
-static int socket_last_error(void)
-{
-    return errno;
-}
-
-/**
- * Return whether a socket error indicates timeout.
- *
- * @param error Platform or library error code to classify.
- * @return True when the descriptor refers to an open socket.
- */
-static bool socket_error_is_timeout(int error)
-{
-    return error == ETIMEDOUT || error == EAGAIN || error == EWOULDBLOCK;
-}
-
-/**
- * Return whether connect is still in progress.
- *
- * @param error Platform or library error code to classify.
- * @return True when the error indicates a non-blocking connect is still pending.
- */
-static bool socket_error_is_in_progress(int error)
-{
-    return error == EINPROGRESS || error == EWOULDBLOCK;
-}
-
-/**
- * Toggle non-blocking mode on a socket.
- *
- * @param socket_fd Connected TCP socket.
- * @param enabled Whether the socket should use non-blocking I/O.
- * @return Zero on success or a negative error code.
- */
-static int socket_set_nonblocking(chttpx_socket_t socket_fd, bool enabled)
-{
-    int flags = fcntl(socket_fd, F_GETFL, 0);
-    if (flags < 0)
-        return cHTTPX_ERR_UNAVAILABLE;
-
-    if (enabled)
-        flags |= O_NONBLOCK;
-    else
-        flags &= ~O_NONBLOCK;
-
-    return fcntl(socket_fd, F_SETFL, flags) == 0 ? cHTTPX_OK : cHTTPX_ERR_UNAVAILABLE;
-}
-
-/**
- * Apply call timeouts to a connected socket.
- *
- * @param socket_fd Connected TCP socket.
- * @return Zero on success or a negative error code.
- */
-static int socket_set_call_timeouts(chttpx_socket_t socket_fd)
-{
-    struct timeval timeout = {.tv_sec = CHTTPX_CALL_TIMEOUT_SEC, .tv_usec = 0};
-    if (setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
-        return cHTTPX_ERR_UNAVAILABLE;
-    if (setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
-        return cHTTPX_ERR_UNAVAILABLE;
-    return cHTTPX_OK;
-}
-
-/**
- * Wait for a non-blocking connect to finish.
- *
- * @param socket_fd Connected TCP socket.
- * @return Zero on success or a negative error code.
- */
-static int wait_for_connect(chttpx_socket_t socket_fd)
-{
-    fd_set write_set;
-    fd_set error_set;
-    FD_ZERO(&write_set);
-    FD_ZERO(&error_set);
-    FD_SET(socket_fd, &write_set);
-    FD_SET(socket_fd, &error_set);
-
-    struct timeval timeout = {.tv_sec = CHTTPX_CALL_TIMEOUT_SEC, .tv_usec = 0};
-
-    int ready = select(socket_fd + 1, NULL, &write_set, &error_set, &timeout);
-
-    if (ready == 0)
-        return cHTTPX_ERR_TIMEOUT;
-
-    if (ready < 0)
-        return socket_error_is_timeout(socket_last_error()) ? cHTTPX_ERR_TIMEOUT : cHTTPX_ERR_UNAVAILABLE;
-
-    int socket_error = 0;
-    socklen_t error_size = sizeof(socket_error);
-
-    if (getsockopt(socket_fd, SOL_SOCKET, SO_ERROR,
-                   &socket_error,
-                   &error_size) != 0)
-        return cHTTPX_ERR_UNAVAILABLE;
-
-    if (socket_error == 0)
-        return cHTTPX_OK;
-
-    return socket_error_is_timeout(socket_error) ? cHTTPX_ERR_TIMEOUT : cHTTPX_ERR_UNAVAILABLE;
-}
-
-/**
- * Establish a TCP connection to a parsed remote URL.
- *
- * @param remote Parsed remote host, port, and base path.
- * @param connected Output socket set when TCP connect succeeds.
- * @return Zero on success or a negative error code.
- */
-static int connect_remote(const chttpx_remote_url_t* remote, chttpx_socket_t* connected)
-{
-    if (!remote || !connected)
-        return cHTTPX_ERR_INVALID_ARGUMENT;
-
-    *connected = -1;
-
-    struct addrinfo hints;
-    struct addrinfo* result = NULL;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    if (getaddrinfo(remote->host, remote->port, &hints, &result) != 0)
-        return cHTTPX_ERR_UNAVAILABLE;
-
-    int final_result = cHTTPX_ERR_UNAVAILABLE;
-
-    for (struct addrinfo* current = result; current; current = current->ai_next)
-    {
-        chttpx_socket_t socket_fd = socket(current->ai_family, current->ai_socktype, current->ai_protocol);
-        if (socket_fd < 0)
-            continue;
-
-        if (socket_set_nonblocking(socket_fd, true) != cHTTPX_OK)
-        {
-            chttpx_close(socket_fd);
-            continue;
-        }
-
-        int connect_result = connect(socket_fd, current->ai_addr, (int)current->ai_addrlen);
-        if (connect_result != 0)
-        {
-            int error = socket_last_error();
-            if (!socket_error_is_in_progress(error))
-            {
-                chttpx_close(socket_fd);
-                continue;
-            }
-
-            int wait_result = wait_for_connect(socket_fd);
-            if (wait_result != cHTTPX_OK)
-            {
-                chttpx_close(socket_fd);
-                final_result = wait_result;
-                if (wait_result == cHTTPX_ERR_TIMEOUT)
-                    break;
-                continue;
-            }
-        }
-
-        if (socket_set_nonblocking(socket_fd, false) != cHTTPX_OK ||
-            socket_set_call_timeouts(socket_fd) != cHTTPX_OK)
-        {
-            chttpx_close(socket_fd);
-            continue;
-        }
-
-        *connected = socket_fd;
-        final_result = cHTTPX_OK;
-        break;
-    }
-
-    freeaddrinfo(result);
-    return final_result;
-}
-
-/**
- * Normalize remote Content-Type for local responses.
- *
- * @param value Content-Type header value from a remote response.
- * @return Stable library Content-Type constant for the given value.
- */
-static const char* remote_response_content_type(const char* value)
-{
-    if (!value)
-        return cHTTPX_CTYPE_OCTET;
-    if (strncasecmp(value, "application/json", 16) == 0)
-        return cHTTPX_CTYPE_JSON;
-    if (strncasecmp(value, "text/plain", 10) == 0)
-        return cHTTPX_CTYPE_TEXT;
-    if (strncasecmp(value, "text/html", 9) == 0)
-        return cHTTPX_CTYPE_HTML;
-    return cHTTPX_CTYPE_OCTET;
-}
-
-/**
- * Extract Content-Type from a raw HTTP header block.
- *
- * @param headers Raw HTTP response headers including the status line.
- * @return Content-Type field value within headers, or NULL when absent.
- */
-static const char* find_remote_content_type(char* headers)
-{
-    char* line = strstr(headers, "\r\n");
-    if (!line)
-        return NULL;
-
-    line += 2;
-    while (*line)
-    {
-        char* end = strstr(line, "\r\n");
-        if (!end || end == line)
-            break;
-
-        if ((size_t)(end - line) > 13 && strncasecmp(line, "Content-Type:", 13) == 0)
-        {
-            char* value = line + 13;
-            while (value < end && (*value == ' ' || *value == '\t'))
-                value++;
-
-            *end = '\0';
-            return value;
-        }
-
-        line = end + 2;
-    }
-
-    return NULL;
-}
-
-/**
  * Log remote TLS failures through the source server logger.
  *
  * @param source Originating request for inherited metadata.
@@ -919,13 +588,13 @@ static void log_remote_tls_error(chttpx_request_t* source, const char* message)
         server->logger(cHTTPX_LOG_ERROR, source->request_id, message, server->logger_data);
 }
 
-static int remote_call(chttpx_request_t* source, const chttpx_app_remote_t* target, const char* method, const char* path, const void* body,
+static int remote_call(chttpx_request_t* source, chttpx_app_remote_t* target, const char* method, const char* path, const void* body,
                        size_t body_size, const char* content_type, chttpx_response_t* res)
 {
     if (!source || !target)
         return cHTTPX_ERR_INVALID_ARGUMENT;
 
-    int result = _chttpx_http2_call(source, target->base_url, &target->tls, method, path, body, body_size, content_type, res);
+    int result = _chttpx_http2_call_cached(&target->idle, source, target->base_url, &target->tls, method, path, body, body_size, content_type, res);
     if (result == cHTTPX_ERR_TLS)
         log_remote_tls_error(source, "remote HTTP/2 TLS handshake, ALPN, or certificate verification failed");
     return result;

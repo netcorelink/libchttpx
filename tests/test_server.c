@@ -3,6 +3,8 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <poll.h>
+#include <nghttp2/nghttp2.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -302,6 +304,140 @@ static void wait_until_listening(chttpx_serv_t* server)
     assert(__atomic_load_n(&server->listening, __ATOMIC_ACQUIRE));
 }
 
+/* Enter HTTP/2 mode on more connections than the default worker count. */
+static void start_idle_h2(chttpx_socket_t fd)
+{
+    static const char preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+                                  "\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+    assert(cHTTPX_SendAll(fd, preface, sizeof(preface) - 1) == cHTTPX_OK);
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    assert(poll(&ready, 1, 2000) == 1);
+    unsigned char header[9];
+    assert(recv(fd, header, sizeof(header), MSG_WAITALL) == sizeof(header));
+    assert(header[3] == 4); /* SETTINGS */
+}
+
+static void flush_frames(int fd, nghttp2_session* session)
+{
+    const uint8_t* bytes;
+    ssize_t size;
+    while ((size = nghttp2_session_mem_send(session, &bytes)) > 0)
+        assert(cHTTPX_SendAll(fd, bytes, (size_t)size) == cHTTPX_OK);
+    assert(size == 0);
+}
+
+/* Leave one request open and cancel a second on the same connection. */
+static void interrupt_upload(uint16_t port)
+{
+    int fd = open_idle_connection(port);
+    nghttp2_session_callbacks* callbacks = NULL;
+    nghttp2_session* session = NULL;
+    assert(nghttp2_session_callbacks_new(&callbacks) == 0);
+    assert(nghttp2_session_client_new(&session, callbacks, NULL) == 0);
+    nghttp2_session_callbacks_del(callbacks);
+    assert(nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, NULL, 0) == 0);
+
+#define FIELD(name, value) {(uint8_t*)name, (uint8_t*)value, sizeof(name) - 1, sizeof(value) - 1, NGHTTP2_NV_FLAG_NONE}
+    nghttp2_nv headers[] = {FIELD(":method", "POST"), FIELD(":path", "/upload"),
+                            FIELD(":scheme", "http"), FIELD(":authority", "localhost")};
+#undef FIELD
+    for (int i = 0; i < 2; ++i)
+    {
+        int32_t id = nghttp2_submit_headers(session, NGHTTP2_FLAG_NONE, -1, NULL, headers, CHTTPX_ARRAY_LEN(headers), NULL);
+        assert(id > 0);
+        flush_frames(fd, session);
+        if (i)
+        {
+            assert(nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL) == 0);
+            flush_frames(fd, session);
+        }
+    }
+    nghttp2_session_del(session);
+    shutdown(fd, SHUT_WR);
+    unsigned char buffer[256];
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    do
+    {
+        assert(poll(&ready, 1, 2000) == 1);
+    } while (recv(fd, buffer, sizeof(buffer), 0) > 0);
+    chttpx_close(fd);
+}
+
+typedef struct
+{
+    chttpx_serv_t* server;
+    int index;
+} remote_task_t;
+
+static void echo_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    *res = cHTTPX_ResJson(200, "%s", cHTTPX_Query(req, "id"));
+}
+
+static void* concurrent_calls(void* context)
+{
+    remote_task_t* task = context;
+    chttpx_request_t source = {0};
+    source._server = task->server;
+    for (int i = 0; i < 20; ++i)
+    {
+        char expected[32], path[64];
+        snprintf(expected, sizeof(expected), "%d", task->index * 100 + i);
+        snprintf(path, sizeof(path), "/echo?id=%s", expected);
+        chttpx_response_t res;
+        assert(cHTTPX_Call(&source, "remote-payments", "GET", path, &res) == cHTTPX_OK);
+        assert(res.status == 200 && res.body_size == strlen(expected));
+        assert(memcmp(res.body, expected, res.body_size) == 0);
+        cHTTPX_ResponseCleanup(&res);
+    }
+    return NULL;
+}
+
+static void template_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    assert(req->params_count == 1);
+    assert(strcmp(req->params[0].value, "fixed") == 0);
+    assert(req->query_count == 4);
+    assert(strcmp(cHTTPX_Query(req, "key"), "one two") == 0);
+    assert(strcmp(cHTTPX_Query(req, "a=b"), "x&y") == 0);
+    assert(strcmp(cHTTPX_Query(req, "empty"), "") == 0);
+    res->status = 200;
+    res->content_type = cHTTPX_CTYPE_TEXT;
+    res->body = (const unsigned char*)cHTTPX_Query(req, "key");
+    res->body_size = strlen((const char*)res->body);
+    res->body_ownership = cHTTPX_BODY_BORROWED;
+    assert(cHTTPX_HeaderAdd(res, "Set-Cookie", "a=1") == 0);
+    assert(cHTTPX_HeaderAdd(res, "Set-Cookie", "b=2") == 0);
+}
+
+static void upload_handler(chttpx_request_t* req, chttpx_response_t* res)
+{
+    const chttpx_file_t* file = cHTTPX_RequestFile(req);
+    assert(file && file->size == 131072 && req->body_size == file->size);
+    assert(req->body[0] == 42 && req->body[file->size - 1] == 42 && !req->body[file->size]);
+    assert(strlen(cHTTPX_HeaderGet(req, "X-Large")) == 2048);
+    *res = cHTTPX_ResFile(200, cHTTPX_CTYPE_OCTET, file->path);
+}
+
+static void large_transfer(uint16_t port)
+{
+    static unsigned char payload[131072];
+    memset(payload, 42, sizeof(payload));
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u", port);
+    chttpx_request_t source = {0};
+    chttpx_response_t response = {0};
+    char field[2049];
+    memset(field, 'a', sizeof(field) - 1);
+    field[sizeof(field) - 1] = '\0';
+    assert(cHTTPX_HeaderSet(&source, "X-Large", field) == 0);
+    assert(_chttpx_http2_call(&source, url, NULL, "POST", "/upload", payload, sizeof(payload),
+                              cHTTPX_CTYPE_OCTET, &response) == cHTTPX_OK);
+    assert(response.status == 200 && response.body_size == sizeof(payload));
+    assert(!memcmp(response.body, payload, sizeof(payload)));
+    cHTTPX_ResponseCleanup(&response);
+}
+
 /** Multi-server App integration: CORS, Call, remote proxies, and limits. */
 int main(void)
 {
@@ -319,6 +455,7 @@ int main(void)
     chttpx_config_t remote_config = cHTTPX_DefaultConfig();
     assert(remote_config.network_mode == cHTTPX_NETWORK_DUAL);
     remote_config.port = 0;
+    remote_config.metrics_enabled = true;
 
     chttpx_serv_t* remote_server = cHTTPX_AppServer(&remote_app, "payments", &remote_config);
     assert(remote_server);
@@ -326,6 +463,7 @@ int main(void)
     chttpx_router_t remote_router = cHTTPX_RoutePathPrefix(remote_server, "");
     assert(cHTTPX_Post(&remote_router, "/process", internal_handler));
     assert(cHTTPX_Post(&remote_router, "/error", remote_error_handler));
+    assert(cHTTPX_Get(&remote_router, "/echo", echo_handler));
 
     assert(cHTTPX_AppStart(&remote_app) == cHTTPX_OK);
     wait_until_listening(remote_server);
@@ -372,6 +510,13 @@ int main(void)
     assert(cHTTPX_Post(&public_router, "/proxy-unavailable", unavailable_proxy_handler));
     assert(cHTTPX_Post(&public_router, "/proxy-custom", custom_proxy_handler));
 
+    assert(cHTTPX_Get(&public_router, "/ordered/{id}", template_handler));
+    assert(cHTTPX_Get(&public_router, "/ordered/fixed", empty_handler));
+    assert(cHTTPX_Get(&public_router, "/literal/fixed", ip_handler));
+    assert(cHTTPX_Get(&public_router, "/literal/{id}", template_handler));
+    assert(cHTTPX_Get(&public_router, "/literal/fixed", template_handler));
+    assert(cHTTPX_Post(&public_router, "/upload", upload_handler));
+
     chttpx_router_t internal_router = cHTTPX_RoutePathPrefix(internal_api, "");
     assert(cHTTPX_Post(&internal_router, "/process", internal_handler));
 
@@ -401,6 +546,9 @@ int main(void)
     chttpx_socket_t idle_connections[40];
     for (size_t i = 0; i < CHTTPX_ARRAY_LEN(idle_connections); i++)
         idle_connections[i] = open_idle_connection(public_port);
+
+    for (size_t i = 0; i < CHTTPX_ARRAY_LEN(idle_connections); i++)
+        start_idle_h2(idle_connections[i]);
 
     struct timespec concurrency_start;
     struct timespec concurrency_end;
@@ -506,6 +654,33 @@ int main(void)
              "POST /body HTTP/2\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n0123456789012345678901234567890123456789",
              response, sizeof(response));
     assert(strstr(response, "HTTP/2 413 Payload Too Large") != NULL);
+
+    chttpx_metrics_t remote_metrics;
+    assert(cHTTPX_ServerMetrics(remote_server, &remote_metrics) == cHTTPX_OK);
+    assert(remote_metrics.requests_total == 2);
+    assert(remote_metrics.connections_accepted_total == 1);
+
+    exchange(public_port, "GET /ordered/fixed?key=one+two&key=no&a%3Db=x%26y&ignored&empty= HTTP/2\r\nHost: localhost\r\n\r\n",
+             response, sizeof(response));
+    assert(strstr(response, "HTTP/2 200 OK"));
+    assert(strstr(response, "set-cookie: a=1\r\n") && strstr(response, "set-cookie: b=2\r\n"));
+    assert(strstr(response, "etag: \"") && strstr(response, "\r\n\r\none two"));
+    exchange(public_port, "GET /literal/fixed HTTP/2\r\nHost: localhost\r\n\r\n", response, sizeof(response));
+    assert(strstr(response, "HTTP/2 204 No Content"));
+    exchange(public_port, "GET /ordered/fixed?key=%zz HTTP/2\r\nHost: localhost\r\n\r\n", response, sizeof(response));
+    assert(strstr(response, "HTTP/2 400 Bad Request"));
+    large_transfer(public_port);
+    interrupt_upload(public_port);
+
+    remote_task_t tasks[4];
+    pthread_t workers[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        tasks[i] = (remote_task_t){public_api, i};
+        assert(pthread_create(&workers[i], NULL, concurrent_calls, &tasks[i]) == 0);
+    }
+    for (int i = 0; i < 4; ++i)
+        assert(pthread_join(workers[i], NULL) == 0);
 
     cHTTPX_AppShutdown(&app);
     cHTTPX_AppShutdown(&remote_app);

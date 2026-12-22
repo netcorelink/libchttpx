@@ -1,4 +1,9 @@
 #include "cHTTPX_http2.h"
+#include "cHTTPX_internal.h"
+#include "cHTTPX_media.h"
+#include <poll.h>
+#include "cHTTPX_inet.h"
+#include <sys/mman.h>
 
 #include "cHTTPX_crosspltm.h"
 #include "cHTTPX_headers.h"
@@ -15,21 +20,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
+#include <time.h>
 #include <strings.h>
 
 #define CHTTPX_H2_PROTOCOL "HTTP/2"
 #define CHTTPX_H2_CALL_TIMEOUT_SEC 30
 #define CHTTPX_H2_MAX_AUTHORITY 512
 
-typedef struct chttpx_h2_server chttpx_h2_server_t;
-
 typedef struct chttpx_h2_sse_chunk
 {
-    unsigned char* data;
     size_t size;
     size_t offset;
     bool completed;
     struct chttpx_h2_sse_chunk* next;
+    unsigned char data[];
 } chttpx_h2_sse_chunk_t;
 
 /**
@@ -45,12 +50,21 @@ typedef struct chttpx_h2_stream
     char protocol[32];
     char path[CHTTPX_MAX_PATH];
     char authority[CHTTPX_H2_MAX_AUTHORITY];
-    chttpx_header_t headers[MAX_HEADERS];
+    /* Offsets remain valid when the byte buffer grows. */
+    struct {
+        size_t name;
+        size_t value;
+    } headers[MAX_HEADERS];
     size_t headers_count;
+    size_t header_bytes;
+    size_t header_capacity;
+    char* header_heap;
+    char header_inline[1024];
     unsigned char* body;
     size_t body_size;
     size_t body_capacity;
     size_t body_limit;
+    FILE* upload;
     bool responded;
     bool request_ready;
     bool ready_queued;
@@ -61,13 +75,15 @@ typedef struct chttpx_h2_stream
     bool sse_connected;
     int error_status;
     char* response;
-    size_t response_size;
-    size_t response_body_offset;
-    size_t response_body_sent;
+    FILE* response_file;
+    uint64_t response_size;
+    uint64_t response_body_sent;
     chttpx_h2_server_t* connection;
     chttpx_wsocket_t* websocket;
     chttpx_request_t* websocket_request;
     struct chttpx_h2_stream* ready_next;
+    struct chttpx_h2_stream* active_next;
+    struct chttpx_h2_stream** active_link;
     chttpx_h2_sse_chunk_t* sse_chunks;
     chttpx_h2_sse_chunk_t* sse_chunks_tail;
 } chttpx_h2_stream_t;
@@ -81,7 +97,12 @@ struct chttpx_h2_server
     chttpx_socket_t fd;
     void* tls_session;
     nghttp2_session* session;
+    char client_ip[sizeof(((chttpx_request_t*)0)->client_ip)];
     chttpx_h2_ws_send_t* ws_outgoing;
+    chttpx_h2_stream_t* active;
+    bool nonblocking;
+    bool streaming;
+    int blocked;
     chttpx_h2_stream_t* ready_head;
     chttpx_h2_stream_t* ready_tail;
 };
@@ -90,32 +111,34 @@ struct chttpx_h2_ws_send
 {
     chttpx_h2_server_t* connection;
     int32_t stream_id;
-    unsigned char* data;
     size_t size;
     size_t offset;
     bool end_stream;
     bool completed;
     chttpx_h2_ws_send_t* next;
+    unsigned char data[];
 };
 
 /**
  * Client-side HTTP/2 session state for outbound calls.
  */
-typedef struct
+struct chttpx_h2_client
 {
     chttpx_socket_t fd;
     void* tls_session;
+    void* tls_context;
+    time_t idle_since;
+    uint32_t stream_error;
     nghttp2_session* session;
     int32_t stream_id;
     bool done;
     int status;
     char content_type[512];
-    chttpx_header_t headers[MAX_HEADERS];
-    size_t headers_count;
+    chttpx_response_t* response;
     unsigned char* body;
     size_t body_size;
     size_t body_capacity;
-} chttpx_h2_client_t;
+};
 
 /**
  * Streaming request body cursor for nghttp2 data provider.
@@ -192,8 +215,19 @@ static void h2_stream_free(chttpx_h2_stream_t* stream)
 {
     if (!stream)
         return;
+    if (stream->active_link)
+    {
+        *stream->active_link = stream->active_next;
+        if (stream->active_next)
+            stream->active_next->active_link = stream->active_link;
+    }
+    free(stream->header_heap);
     free(stream->body);
+    if (stream->upload)
+        fclose(stream->upload);
     free(stream->response);
+    if (stream->response_file)
+        fclose(stream->response_file);
     if (stream->websocket)
         _chttpx_websocket_destroy(stream->websocket);
     if (stream->websocket_request)
@@ -207,7 +241,6 @@ static void h2_stream_free(chttpx_h2_stream_t* stream)
     while (chunk)
     {
         chttpx_h2_sse_chunk_t* next = chunk->next;
-        free(chunk->data);
         free(chunk);
         chunk = next;
     }
@@ -325,12 +358,47 @@ static int h2_stream_add_header(chttpx_h2_stream_t* stream, const uint8_t* name,
         return 0;
     }
 
-    chttpx_header_t* header = &stream->headers[stream->headers_count++];
-    memcpy(header->name, name, namelen);
-    header->name[namelen] = '\0';
-    memcpy(header->value, value, valuelen);
-    header->value[valuelen] = '\0';
+    /* Two terminators per pair fit in the original per-field bounds. */
+    const size_t limit = (size_t)MAX_HEADERS * (MAX_HEADER_NAME + MAX_HEADER_VALUE);
+    size_t added = namelen + valuelen + 2;
+    if (added > limit - stream->header_bytes)
+    {
+        stream->error_status = cHTTPX_StatusRequestHeaderFieldsTooLarge;
+        return 0;
+    }
+    size_t required = stream->header_bytes + added;
+    size_t capacity = stream->header_heap ? stream->header_capacity : sizeof(stream->header_inline);
+    if (required > capacity)
+    {
+        while (capacity < required)
+            capacity = capacity > limit / 2 ? limit : capacity * 2;
+        bool was_inline = stream->header_heap == NULL;
+        char* grown = realloc(stream->header_heap, capacity);
+        if (!grown)
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        if (was_inline)
+            memcpy(grown, stream->header_inline, stream->header_bytes);
+        stream->header_heap = grown;
+        stream->header_capacity = capacity;
+    }
+
+    char* bytes = stream->header_heap ? stream->header_heap : stream->header_inline;
+    size_t i = stream->headers_count++;
+    size_t start = stream->header_bytes;
+    stream->headers[i].name = start;
+    memcpy(bytes + start, name, namelen);
+    bytes[start + namelen] = '\0';
+    start += namelen + 1;
+    stream->headers[i].value = start;
+    memcpy(bytes + start, value, valuelen);
+    bytes[start + valuelen] = '\0';
+    stream->header_bytes = required;
     return 0;
+}
+
+static const char* h2_header_bytes(const chttpx_h2_stream_t* stream)
+{
+    return stream->header_heap ? stream->header_heap : stream->header_inline;
 }
 
 /**
@@ -344,9 +412,10 @@ static const char* h2_request_header(const chttpx_h2_stream_t* stream, const cha
 {
     if (!stream || !name)
         return NULL;
+    const char* bytes = h2_header_bytes(stream);
     for (size_t i = 0; i < stream->headers_count; i++)
-        if (strcasecmp(stream->headers[i].name, name) == 0)
-            return stream->headers[i].value;
+        if (strcasecmp(bytes + stream->headers[i].name, name) == 0)
+            return bytes + stream->headers[i].value;
     return NULL;
 }
 
@@ -394,15 +463,45 @@ static int h2_append_body(chttpx_h2_server_t* connection, chttpx_h2_stream_t* st
         return 0;
     }
 
+    if (stream->body_size + len == SIZE_MAX)
+        return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     size_t required = stream->body_size + len + 1;
+    /* Keep small bodies in memory. Spool large file uploads as DATA arrives.
+     * A private mapping later preserves the writable, NUL-terminated req->body. */
+    if (!stream->upload && required > 65537)
+    {
+        const char* type = h2_request_header(stream, "content-type");
+        if (type && *type && !cHTTPX_MimeMatch(type, cHTTPX_CTYPE_JSON) &&
+            !cHTTPX_MimeMatch(type, cHTTPX_CTYPE_FORM) && !cHTTPX_MimeMatch(type, "text/*"))
+        {
+            stream->upload = tmpfile();
+            if (!stream->upload || (stream->body_size &&
+                fwrite(stream->body, 1, stream->body_size, stream->upload) != stream->body_size))
+            {
+                stream->error_status = cHTTPX_StatusInternalServerError;
+                return 0;
+            }
+            free(stream->body);
+            stream->body = NULL;
+            stream->body_capacity = 0;
+        }
+    }
+    if (stream->upload)
+    {
+        if (len && fwrite(data, 1, len, stream->upload) != len)
+            stream->error_status = cHTTPX_StatusInternalServerError;
+        else
+            stream->body_size += len;
+        return 0;
+    }
     if (required > stream->body_capacity)
     {
         size_t capacity = stream->body_capacity ? stream->body_capacity : 4096;
         while (capacity < required)
         {
             size_t next = capacity * 2;
-            if (next < capacity || next > stream->body_limit + 1)
-                next = stream->body_limit + 1;
+            if (next < capacity || next - 1 > stream->body_limit)
+                next = stream->body_limit == SIZE_MAX ? required : stream->body_limit + 1;
             capacity = next;
             if (capacity < required && capacity == stream->body_limit + 1)
                 return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
@@ -421,94 +520,77 @@ static int h2_append_body(chttpx_h2_server_t* connection, chttpx_h2_stream_t* st
     return 0;
 }
 
-/**
- * Serialize stream state into an HTTP/1-style header block.
- *
- * @param connection Server-side HTTP/2 connection state.
- * @param stream HTTP/2 stream being decoded, buffered, or responded to.
- * @param output Output pointer receiving allocated request header text.
- * @param output_size Output length of the serialized header block.
- * @return Zero on success or a negative error code.
- */
-static int h2_build_request_text(const chttpx_h2_server_t* connection, const chttpx_h2_stream_t* stream, char** output, size_t* output_size)
+/* Count the equivalent request line, field delimiters and final CRLF to keep
+ * max_header_size identical across transports, without building HTTP/1 text. */
+static int h2_request_headers(const chttpx_h2_stream_t* stream, chttpx_request_t* req)
 {
-    if (!connection || !stream || !output || !output_size || !stream->method[0] || !stream->path[0])
-        return cHTTPX_ERR_PROTOCOL;
-
-    size_t capacity = 256 + strlen(stream->method) + strlen(stream->path) + strlen(stream->authority);
-    for (size_t i = 0; i < stream->headers_count; i++)
+    if (!stream->method[0] || !stream->path[0])
+        return cHTTPX_StatusBadRequest;
+    size_t used = strlen(stream->method) + strlen(stream->path) + strlen(CHTTPX_H2_PROTOCOL) + 6;
+    size_t limit = req->_server->max_header_size ? req->_server->max_header_size : BUFFER_SIZE - 1;
+    bool host = false, length = false;
+    const char* bytes = h2_header_bytes(stream);
+    for (size_t i = 0; i < stream->headers_count; ++i)
     {
-        size_t name_len = strlen(stream->headers[i].name);
-        size_t value_len = strlen(stream->headers[i].value);
-        if (capacity > SIZE_MAX - name_len - value_len - 4)
-            return cHTTPX_ERR_LIMIT;
-        capacity += name_len + value_len + 4;
-    }
-    capacity += 64;
-
-    size_t header_limit = connection->server->max_header_size ? connection->server->max_header_size : BUFFER_SIZE - 1;
-    if (capacity > header_limit + 512)
-        return cHTTPX_ERR_LIMIT;
-
-    char* buffer = malloc(capacity);
-    if (!buffer)
-        return cHTTPX_ERR_MEMORY;
-
-    size_t used = 0;
-    int written = snprintf(buffer, capacity, "%s %s %s\r\n", stream->method, stream->path, CHTTPX_H2_PROTOCOL);
-    if (written < 0 || (size_t)written >= capacity)
-        goto limit_error;
-    used = (size_t)written;
-
-    bool has_host = false;
-    bool has_content_length = false;
-    for (size_t i = 0; i < stream->headers_count; i++)
-    {
-        const chttpx_header_t* header = &stream->headers[i];
-        if (h2_forbidden_header(header->name))
+        const char* name = bytes + stream->headers[i].name;
+        const char* value = bytes + stream->headers[i].value;
+        if (h2_forbidden_header(name))
             continue;
-        if (strcasecmp(header->name, "host") == 0)
-            has_host = true;
-        if (strcasecmp(header->name, "content-length") == 0)
-            has_content_length = true;
-
-        written = snprintf(buffer + used, capacity - used, "%s: %s\r\n", header->name, header->value);
-        if (written < 0 || (size_t)written >= capacity - used)
-            goto limit_error;
-        used += (size_t)written;
+        size_t n = stream->headers[i].value - stream->headers[i].name - 1;
+        size_t end = i + 1 < stream->headers_count ? stream->headers[i + 1].name : stream->header_bytes;
+        size_t v = end - stream->headers[i].value - 1;
+        used += n + v + 4;
+        if (used > limit)
+            return cHTTPX_StatusRequestHeaderFieldsTooLarge;
+        host |= strcasecmp(name, "host") == 0;
+        length |= strcasecmp(name, "content-length") == 0;
+        while (v && (*value == ' ' || *value == '\t'))
+        {
+            value++;
+            v--;
+        }
+        while (v && (value[v - 1] == ' ' || value[v - 1] == '\t'))
+            v--;
+        int status = _chttpx_append_header(req, name, n, value, v);
+        if (status)
+            return status;
     }
-
-    if (!has_host && stream->authority[0])
+    if (!host && stream->authority[0])
     {
-        written = snprintf(buffer + used, capacity - used, "Host: %s\r\n", stream->authority);
-        if (written < 0 || (size_t)written >= capacity - used)
-            goto limit_error;
-        used += (size_t)written;
+        size_t n = strlen(stream->authority);
+        used += 8 + n;
+        int status = _chttpx_append_header(req, "Host", 4, stream->authority, n);
+        if (status)
+            return status;
     }
-
-    if (!has_content_length)
+    if (!length)
     {
-        written = snprintf(buffer + used, capacity - used, "Content-Length: %zu\r\n", stream->body_size);
-        if (written < 0 || (size_t)written >= capacity - used)
-            goto limit_error;
-        used += (size_t)written;
+        char size[32];
+        int n = snprintf(size, sizeof(size), "%zu", stream->body_size);
+        used += 18 + (size_t)n;
+        int status = _chttpx_append_header(req, "Content-Length", 14, size, (size_t)n);
+        if (status)
+            return status;
     }
+    return used > limit ? cHTTPX_StatusRequestHeaderFieldsTooLarge : 0;
+}
 
-    if (capacity - used < 3)
-        goto limit_error;
-    memcpy(buffer + used, "\r\n", 3);
-    used += 2;
-
-    if (used > header_limit)
-        goto limit_error;
-
-    *output = buffer;
-    *output_size = used;
-    return cHTTPX_OK;
-
-limit_error:
-    free(buffer);
-    return cHTTPX_ERR_LIMIT;
+/* Synchronous stream writers must finish each chunk before the handler
+ * returns. Wait only for this case and periodically observe shutdown. */
+static int h2_wait_io(chttpx_h2_server_t* connection, int want, unsigned seconds)
+{
+    struct pollfd pfd = {.fd = connection->fd, .events = want == CHTTPX_IO_WANT_WRITE ? POLLOUT : POLLIN};
+    while (!__atomic_load_n(&connection->server->shutdown_requested, __ATOMIC_ACQUIRE))
+    {
+        int n = poll(&pfd, 1, 1000);
+        if (n > 0)
+            return cHTTPX_OK;
+        if (n < 0 && errno != EINTR)
+            return cHTTPX_ERR_IO;
+        if (n == 0 && seconds && --seconds == 0)
+            return cHTTPX_ERR_TIMEOUT;
+    }
+    return cHTTPX_ERR_STATE;
 }
 
 /**
@@ -528,6 +610,21 @@ static ssize_t h2_server_send(nghttp2_session* session, const uint8_t* data, siz
     chttpx_h2_server_t* connection = user_data;
     if (!connection)
         return NGHTTP2_ERR_CALLBACK_FAILURE;
+    while (connection->nonblocking)
+    {
+        int n = _chttpx_io_send_nonblocking(connection->fd, connection->tls_session, data, length);
+        if (n > 0)
+            return n;
+        if (n != CHTTPX_IO_WANT_WRITE && n != CHTTPX_IO_WANT_READ)
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        if (!connection->streaming)
+        {
+            connection->blocked = n;
+            return NGHTTP2_ERR_WOULDBLOCK;
+        }
+        if (h2_wait_io(connection, n, connection->server->write_timeout_sec) != cHTTPX_OK)
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
     return _chttpx_io_send_all(connection->fd, connection->tls_session, data, length) == cHTTPX_OK ? (ssize_t)length
                : NGHTTP2_ERR_CALLBACK_FAILURE;
 }
@@ -540,7 +637,6 @@ static void h2_sse_reap_chunks(chttpx_h2_stream_t* stream)
         stream->sse_chunks = chunk->next;
         if (!stream->sse_chunks)
             stream->sse_chunks_tail = NULL;
-        free(chunk->data);
         free(chunk);
     }
 }
@@ -573,20 +669,14 @@ static int h2_sse_queue(chttpx_h2_stream_t* stream, const void* data, size_t siz
     if (!stream || !stream->connection || !stream->connection->session || stream->closed)
         return cHTTPX_ERR_STATE;
 
-    chttpx_h2_sse_chunk_t* chunk = calloc(1, sizeof(*chunk));
+    if (size > SIZE_MAX - sizeof(chttpx_h2_sse_chunk_t))
+        return cHTTPX_ERR_LIMIT;
+    chttpx_h2_sse_chunk_t* chunk = malloc(sizeof(*chunk) + size);
     if (!chunk)
         return cHTTPX_ERR_MEMORY;
-
+    *chunk = (chttpx_h2_sse_chunk_t){0};
     if (size)
-    {
-        chunk->data = malloc(size);
-        if (!chunk->data)
-        {
-            free(chunk);
-            return cHTTPX_ERR_MEMORY;
-        }
         memcpy(chunk->data, data, size);
-    }
     chunk->size = size;
 
     if (stream->sse_chunks_tail)
@@ -616,7 +706,6 @@ static int h2_sse_queue(chttpx_h2_stream_t* stream, const void* data, size_t siz
         stream->sse_chunks_tail = stream->sse_chunks;
         while (stream->sse_chunks_tail && stream->sse_chunks_tail->next)
             stream->sse_chunks_tail = stream->sse_chunks_tail->next;
-        free(chunk->data);
         free(chunk);
         stream->sse_connected = false;
         return cHTTPX_ERR_PROTOCOL;
@@ -632,7 +721,15 @@ static int h2_sse_queue(chttpx_h2_stream_t* stream, const void* data, size_t siz
            !__atomic_load_n(&stream->connection->server->shutdown_requested, __ATOMIC_ACQUIRE))
     {
         unsigned char input[BUFFER_SIZE];
-        int received = _chttpx_io_recv(stream->connection->fd, stream->connection->tls_session, input, sizeof(input));
+        chttpx_h2_server_t* connection = stream->connection;
+        int received = _chttpx_io_recv_nonblocking(connection->fd, connection->tls_session, input, sizeof(input));
+        if (received == CHTTPX_IO_WANT_READ || received == CHTTPX_IO_WANT_WRITE)
+        {
+            int wait = h2_wait_io(connection, received, connection->server->read_timeout_sec);
+            if (wait == cHTTPX_OK)
+                continue;
+            received = wait;
+        }
         if (received <= 0)
         {
             stream->sse_connected = false;
@@ -678,15 +775,9 @@ static int h2_sse_open(void* context, const struct chttpx_response* response)
 
     nghttp2_nv headers[MAX_HEADERS + 3];
     char names[MAX_HEADERS][MAX_HEADER_NAME];
-    char content_length[32];
     size_t count = 0;
     headers[count++] = h2_nv(":status", status_text);
     headers[count++] = h2_nv("content-type", response->content_type ? response->content_type : cHTTPX_CTYPE_SSE);
-    if (response->_file_stream)
-    {
-        snprintf(content_length, sizeof(content_length), "%llu", (unsigned long long)response->_file_size);
-        headers[count++] = h2_nv("content-length", content_length);
-    }
 
     for (size_t i = 0; i < response->headers_count && count < CHTTPX_ARRAY_LEN(headers); i++)
     {
@@ -708,6 +799,7 @@ static int h2_sse_open(void* context, const struct chttpx_response* response)
         return cHTTPX_ERR_PROTOCOL;
 
     stream->responded = true;
+    stream->connection->streaming = true;
     stream->sse_open = true;
     stream->sse_connected = true;
 
@@ -750,7 +842,7 @@ static bool h2_sse_connected(void* context)
 }
 
 /**
- * nghttp2 data provider for serialized response bodies.
+ * nghttp2 data provider for response bodies.
  *
  * @param session Active nghttp2 session for the callback.
  * @param stream_id HTTP/2 stream identifier.
@@ -770,11 +862,16 @@ static ssize_t h2_response_read(nghttp2_session* session, int32_t stream_id, uin
     if (!stream || !data_flags)
         return NGHTTP2_ERR_CALLBACK_FAILURE;
 
-    size_t body_size = stream->response_size - stream->response_body_offset;
-    size_t remaining = body_size - stream->response_body_sent;
-    size_t take = remaining < length ? remaining : length;
-    if (take)
-        memcpy(buf, stream->response + stream->response_body_offset + stream->response_body_sent, take);
+    uint64_t body_size = stream->response_size;
+    uint64_t remaining = body_size - stream->response_body_sent;
+    size_t take = remaining < length ? (size_t)remaining : length;
+    if (stream->response_file)
+    {
+        if (fread(buf, 1, take, stream->response_file) != take)
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    }
+    else if (take)
+        memcpy(buf, stream->response + stream->response_body_sent, take);
     stream->response_body_sent += take;
     if (stream->response_body_sent >= body_size)
         *data_flags |= NGHTTP2_DATA_FLAG_EOF;
@@ -846,7 +943,6 @@ static void h2_websocket_cleanup_outgoing(chttpx_h2_server_t* connection, bool a
         if (all || send->completed)
         {
             *current = send->next;
-            free(send->data);
             free(send);
             continue;
         }
@@ -861,21 +957,14 @@ static int h2_websocket_transport_send(void* context, const unsigned char* data,
     if (!stream || !connection || !connection->session || (!data && len))
         return cHTTPX_ERR_STATE;
 
-    chttpx_h2_ws_send_t* send = calloc(1, sizeof(*send));
+    if (len > SIZE_MAX - sizeof(chttpx_h2_ws_send_t))
+        return cHTTPX_ERR_LIMIT;
+    chttpx_h2_ws_send_t* send = malloc(sizeof(*send) + len);
     if (!send)
         return cHTTPX_ERR_MEMORY;
-
+    *send = (chttpx_h2_ws_send_t){0};
     if (len)
-    {
-        send->data = malloc(len);
-        if (!send->data)
-        {
-            free(send);
-            return cHTTPX_ERR_MEMORY;
-        }
         memcpy(send->data, data, len);
-    }
-
     send->connection = connection;
     send->stream_id = stream->id;
     send->size = len;
@@ -892,7 +981,6 @@ static int h2_websocket_transport_send(void* context, const unsigned char* data,
     if (rv != 0)
     {
         connection->ws_outgoing = send->next;
-        free(send->data);
         free(send);
         return cHTTPX_ERR_IO;
     }
@@ -919,13 +1007,21 @@ static chttpx_request_t* h2_websocket_request_create(chttpx_h2_server_t* connect
     }
 
     request->client_fd = connection->fd;
+    memcpy(request->client_ip, connection->client_ip, sizeof(request->client_ip));
     request->_server = connection->server;
     request->_tls_session = connection->tls_session;
     snprintf(request->protocol, sizeof(request->protocol), "%s", CHTTPX_H2_PROTOCOL);
 
     request->headers_count = stream->headers_count;
-    if (stream->headers_count)
-        memcpy(request->headers, stream->headers, stream->headers_count * sizeof(stream->headers[0]));
+    const char* bytes = h2_header_bytes(stream);
+    for (size_t i = 0; i < stream->headers_count; ++i)
+    {
+        const char* name = bytes + stream->headers[i].name;
+        const char* value = bytes + stream->headers[i].value;
+        /* h2_stream_add_header checked both public field sizes. */
+        memcpy(request->headers[i].name, name, strlen(name) + 1);
+        memcpy(request->headers[i].value, value, strlen(value) + 1);
+    }
 
     if (stream->authority[0] && request->headers_count < MAX_HEADERS)
     {
@@ -996,76 +1092,83 @@ static int h2_open_websocket(chttpx_h2_server_t* connection, chttpx_h2_stream_t*
     return 0;
 }
 
-/**
- * Submit a full response parsed from HTTP/1 text.
- *
- * @param connection Server-side HTTP/2 connection state.
- * @param stream HTTP/2 stream being decoded, buffered, or responded to.
- * @return Zero on success or a negative error code.
- */
-static int h2_submit_serialized_response(chttpx_h2_server_t* connection, chttpx_h2_stream_t* stream)
+/* nghttp2 copies NV_FLAG_NONE fields on submission. DATA can be pulled much
+ * later, after middleware and request-owned resources have been released. */
+static int h2_submit_response(chttpx_request_t* req, chttpx_response_t* res)
 {
-    if (!connection || !stream || !stream->response)
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
+    chttpx_h2_stream_t* stream = req->_stream_transport.context;
+    bool file = res->_file_stream != NULL;
+    if (stream->closed || res->status < 100 || res->status > 599 ||
+        (!file && res->body_size && !res->body) || res->headers_count > MAX_HEADERS)
+        return cHTTPX_ERR_STATE;
 
-    char* delimiter = strstr(stream->response, "\r\n\r\n");
-    if (!delimiter)
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-
-    stream->response_body_offset = (size_t)(delimiter - stream->response) + 4;
-    if (stream->response_body_offset > stream->response_size)
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-
-    char* line_end = strstr(stream->response, "\r\n");
-    if (!line_end)
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-    *line_end = '\0';
-
-    int status = 0;
-    if (sscanf(stream->response, CHTTPX_H2_PROTOCOL " %d", &status) != 1 || status < 100 || status > 599)
-        return NGHTTP2_ERR_CALLBACK_FAILURE;
-
-    char status_text[4];
-    snprintf(status_text, sizeof(status_text), "%03d", status);
-
-    nghttp2_nv headers[MAX_HEADERS + 4];
+    char status[4], length[32], etag[32];
+    snprintf(status, sizeof(status), "%03d", res->status);
+    snprintf(length, sizeof(length), "%llu", (unsigned long long)(file ? res->_file_size : res->body_size));
+    nghttp2_nv headers[MAX_HEADERS + 9];
     size_t count = 0;
-    headers[count++] = h2_nv(":status", status_text);
-
-    char* cursor = line_end + 2;
-    while (cursor < delimiter && *cursor)
+    headers[count++] = h2_nv(":status", status);
+    headers[count++] = h2_nv("content-type", res->content_type ? res->content_type : cHTTPX_CTYPE_OCTET);
+    headers[count++] = h2_nv("content-length", length);
+    if (!file)
     {
-        char* end = strstr(cursor, "\r\n");
-        if (!end || end > delimiter)
-            break;
-        *end = '\0';
-
-        char* colon = strchr(cursor, ':');
-        if (colon)
-        {
-            *colon = '\0';
-            char* value = colon + 1;
-            while (*value == ' ' || *value == '\t')
-                value++;
-            for (char* p = cursor; *p; p++)
-                *p = (char)tolower((unsigned char)*p);
-
-            if (!h2_forbidden_header(cursor) && count < CHTTPX_ARRAY_LEN(headers))
-                headers[count++] = h2_nv(cursor, value);
-        }
-        cursor = end + 2;
+        snprintf(etag, sizeof(etag), "\"%llx\"", (unsigned long long)_chttpx_etag_hash(res->body, res->body_size));
+        headers[count++] = h2_nv("etag", etag);
     }
-
-    size_t body_size = stream->response_size - stream->response_body_offset;
-    nghttp2_data_provider provider = {
-        .source = {.ptr = stream},
-        .read_callback = h2_response_read,
-    };
-
-    int rv = nghttp2_submit_response(connection->session, stream->id, headers, count, body_size ? &provider : NULL);
-    if (rv == 0)
-        stream->responded = true;
-    return rv;
+    chttpx_serv_t* server = req->_server;
+    if (!file && server->cors.enabled)
+    {
+        const char* origin = _chttpx_allowed_origin(server, cHTTPX_HeaderGet(req, "Origin"));
+        if (origin)
+        {
+            headers[count++] = h2_nv("access-control-allow-origin", origin);
+            headers[count++] = h2_nv("access-control-allow-methods", server->cors.methods);
+            headers[count++] = h2_nv("access-control-allow-headers", server->cors.headers);
+            headers[count++] = h2_nv("access-control-allow-credentials", "true");
+        }
+    }
+    if (!file && req->request_id[0])
+        headers[count++] = h2_nv("x-request-id", req->request_id);
+    for (size_t i = 0; i < res->headers_count; ++i)
+    {
+        char* name = res->headers[i].name;
+        if (h2_forbidden_header(name) ||
+            (file && (!strcasecmp(name, "content-length") || !strcasecmp(name, "content-type"))))
+            continue;
+        for (char* p = name; *p; ++p)
+            *p = (char)tolower((unsigned char)*p);
+        headers[count++] = h2_nv(name, res->headers[i].value);
+    }
+    if (file)
+    {
+        /* Pull only the bytes allowed by the stream's flow-control window. */
+        stream->response_file = res->_file_stream;
+        stream->response_size = res->_file_size;
+        res->_file_stream = NULL;
+    }
+    else if (res->body_size)
+    {
+        if (res->body_ownership == cHTTPX_BODY_OWNED)
+        {
+            stream->response = (char*)res->body;
+            res->body_ownership = cHTTPX_BODY_BORROWED;
+        }
+        else
+        {
+            stream->response = malloc(res->body_size);
+            if (!stream->response)
+                return cHTTPX_ERR_MEMORY;
+            memcpy(stream->response, res->body, res->body_size);
+        }
+        stream->response_size = res->body_size;
+    }
+    nghttp2_data_provider provider = {.source.ptr = stream, .read_callback = h2_response_read};
+    int rv = nghttp2_submit_response(stream->connection->session, stream->id, headers, count,
+                                     stream->response_size ? &provider : NULL);
+    if (rv != 0)
+        return cHTTPX_ERR_PROTOCOL;
+    stream->responded = true;
+    return cHTTPX_OK;
 }
 
 /**
@@ -1083,23 +1186,39 @@ static int h2_process_request(chttpx_h2_server_t* connection, chttpx_h2_stream_t
     if (stream->error_status)
         return h2_submit_text_response(connection, stream, stream->error_status, cHTTPX_CTYPE_TEXT);
 
-    char* headers = NULL;
-    size_t header_size = 0;
-    int build_result = h2_build_request_text(connection, stream, &headers, &header_size);
-    if (build_result != cHTTPX_OK)
-        return h2_submit_text_response(connection, stream,
-            build_result == cHTTPX_ERR_LIMIT ? cHTTPX_StatusRequestHeaderFieldsTooLarge : cHTTPX_StatusBadRequest,
-            cHTTPX_CTYPE_TEXT);
-
-    unsigned char* body = stream->body;
-    size_t body_size = stream->body_size;
-    stream->body = NULL;
-    stream->body_size = 0;
-    stream->body_capacity = 0;
-
-    char* response = NULL;
-    size_t response_size = 0;
-    chttpx_stream_transport_t stream_transport = {
+    chttpx_request_t* req = calloc(1, sizeof(*req));
+    if (!req)
+        return h2_submit_text_response(connection, stream, 500, cHTTPX_CTYPE_TEXT);
+    req->_server = connection->server;
+    req->client_fd = connection->fd;
+    req->_tls_session = connection->tls_session;
+    int status = h2_request_headers(stream, req);
+    if (status)
+    {
+        free(req);
+        return h2_submit_text_response(connection, stream, status, cHTTPX_CTYPE_TEXT);
+    }
+    req->method = strdup(stream->method);
+    req->path = strdup(stream->path);
+    if (!req->method || !req->path)
+        req->_parse_status = cHTTPX_StatusInternalServerError;
+    memcpy(req->client_ip, connection->client_ip, sizeof(req->client_ip));
+    memcpy(req->protocol, CHTTPX_H2_PROTOCOL, sizeof(CHTTPX_H2_PROTOCOL));
+    req->body = stream->body;
+    req->body_size = req->content_length = stream->body_size;
+    void* mapping = MAP_FAILED;
+    if (stream->upload)
+    {
+        if (fputc(0, stream->upload) != EOF && fflush(stream->upload) == 0)
+            mapping = mmap(NULL, stream->body_size + 1, PROT_READ | PROT_WRITE, MAP_PRIVATE, fileno(stream->upload), 0);
+        fclose(stream->upload);
+        stream->upload = NULL;
+        if (mapping == MAP_FAILED)
+            req->_parse_status = cHTTPX_StatusInternalServerError;
+        else
+            req->body = mapping;
+    }
+    req->_stream_transport = (chttpx_stream_transport_t){
         .context = stream,
         .open = h2_sse_open,
         .write = h2_sse_write,
@@ -1108,35 +1227,21 @@ static int h2_process_request(chttpx_h2_server_t* connection, chttpx_h2_stream_t
     };
 
     stream->handler_active = true;
-    int execute_result = _chttpx_execute_prefetched(connection->server, connection->fd, connection->tls_session,
-        headers, header_size, body, body_size, NULL, body_size, &stream_transport, &response, &response_size);
-    free(headers);
-
-    if (execute_result == cHTTPX_OK && !response && response_size == SIZE_MAX)
-    {
-        stream->handler_active = false;
-        if (stream->closed)
-            h2_stream_free(stream);
-        return 0;
-    }
-
+    int result = _chttpx_execute_request(req, NULL, 0, h2_submit_response, NULL, NULL);
+    connection->streaming = false;
+    if (mapping != MAP_FAILED)
+        munmap(mapping, stream->body_size + 1);
+    free(stream->body);
+    stream->body = NULL;
     stream->handler_active = false;
     if (stream->closed)
     {
-        free(response);
         h2_stream_free(stream);
         return 0;
     }
-
-    if (execute_result != cHTTPX_OK || !response)
-    {
-        free(response);
-        return h2_submit_text_response(connection, stream, cHTTPX_StatusInternalServerError, cHTTPX_CTYPE_TEXT);
-    }
-
-    stream->response = response;
-    stream->response_size = response_size;
-    return h2_submit_serialized_response(connection, stream);
+    if (result != cHTTPX_OK && !stream->responded)
+        return h2_submit_text_response(connection, stream, 500, cHTTPX_CTYPE_TEXT);
+    return result;
 }
 
 static int h2_process_ready(chttpx_h2_server_t* connection)
@@ -1183,6 +1288,11 @@ static int h2_server_begin_headers(nghttp2_session* session, const nghttp2_frame
         free(stream);
         return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
+    stream->active_next = connection->active;
+    stream->active_link = &connection->active;
+    if (connection->active)
+        connection->active->active_link = &stream->active_next;
+    connection->active = stream;
     return 0;
 }
 
@@ -1322,25 +1432,14 @@ static int h2_server_stream_close(nghttp2_session* session, int32_t stream_id, u
     return 0;
 }
 
-/**
- * Serve one HTTP/2 connection until shutdown or I/O failure.
- *
- * @param server Server instance.
- * @param client_fd Connected client socket.
- * @param tls_session OpenSSL session for TLS I/O, or NULL for cleartext.
- * @return Zero on success or a negative error code.
- */
-int _chttpx_http2_serve(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session)
+static int h2_init(chttpx_h2_server_t* connection, chttpx_serv_t* server, chttpx_socket_t fd, void* tls, const char* ip)
 {
-    if (!server)
-        return cHTTPX_ERR_INVALID_ARGUMENT;
-
-    chttpx_h2_server_t connection = {
-        .server = server,
-        .fd = client_fd,
-        .tls_session = tls_session,
-    };
-
+    int enabled = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+    connection->server = server;
+    connection->fd = fd;
+    connection->tls_session = tls;
+    snprintf(connection->client_ip, sizeof(connection->client_ip), "%s", ip);
     nghttp2_session_callbacks* callbacks = NULL;
     if (nghttp2_session_callbacks_new(&callbacks) != 0)
         return cHTTPX_ERR_MEMORY;
@@ -1352,7 +1451,7 @@ int _chttpx_http2_serve(chttpx_serv_t* server, chttpx_socket_t client_fd, void* 
     nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, h2_server_frame_recv);
     nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, h2_server_stream_close);
 
-    int rv = nghttp2_session_server_new(&connection.session, callbacks, &connection);
+    int rv = nghttp2_session_server_new(&connection->session, callbacks, connection);
     nghttp2_session_callbacks_del(callbacks);
     if (rv != 0)
         return cHTTPX_ERR_MEMORY;
@@ -1361,62 +1460,88 @@ int _chttpx_http2_serve(chttpx_serv_t* server, chttpx_socket_t client_fd, void* 
         {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 128},
         {NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, 1},
     };
-    if (nghttp2_submit_settings(connection.session, NGHTTP2_FLAG_NONE, settings, CHTTPX_ARRAY_LEN(settings)) != 0 ||
-        nghttp2_session_send(connection.session) != 0)
-    {
-        nghttp2_session_del(connection.session);
-        return cHTTPX_ERR_PROTOCOL;
-    }
+    return nghttp2_submit_settings(connection->session, NGHTTP2_FLAG_NONE, settings,
+                                    CHTTPX_ARRAY_LEN(settings)) == 0 ? cHTTPX_OK : cHTTPX_ERR_PROTOCOL;
+}
 
+void _chttpx_http2_destroy(chttpx_h2_server_t* connection)
+{
+    if (!connection)
+        return;
+    if (connection->session)
+        nghttp2_session_del(connection->session);
+    connection->session = NULL;
+    /* nghttp2_session_del does not run close callbacks for unfinished streams. */
+    while (connection->active)
+        h2_stream_free(connection->active);
+    h2_websocket_cleanup_outgoing(connection, true);
+    free(connection);
+}
+
+/* A session has one owner. A worker drives it until the socket would block
+ * or its read budget runs out. The runtime can then rearm the socket. */
+static int h2_drive(chttpx_h2_server_t* connection)
+{
     unsigned char buffer[BUFFER_SIZE];
-    int result = cHTTPX_OK;
-
-    while (!__atomic_load_n(&server->shutdown_requested, __ATOMIC_ACQUIRE) && (nghttp2_session_want_read(connection.session) || nghttp2_session_want_write(connection.session)))
+    unsigned reads = 0;
+    while (!__atomic_load_n(&connection->server->shutdown_requested, __ATOMIC_ACQUIRE))
     {
-        int received = _chttpx_io_recv(client_fd, tls_session, buffer, sizeof(buffer));
-        if (received == 0)
-            break;
-        if (received < 0)
-        {
-            result = received == cHTTPX_ERR_TIMEOUT ? cHTTPX_ERR_TIMEOUT : cHTTPX_ERR_IO;
-            break;
-        }
+        connection->blocked = 0;
+        if (nghttp2_session_send(connection->session) != 0)
+            return cHTTPX_ERR_IO;
+        h2_websocket_cleanup_outgoing(connection, false);
+        if (connection->blocked)
+            return connection->blocked;
+        if (!nghttp2_session_want_read(connection->session) && !nghttp2_session_want_write(connection->session))
+            return cHTTPX_OK;
+        if (connection->nonblocking && reads++ == 16)
+            return CHTTPX_H2_RESCHEDULE;
+        int n = connection->nonblocking
+            ? _chttpx_io_recv_nonblocking(connection->fd, connection->tls_session, buffer, sizeof(buffer))
+            : _chttpx_io_recv(connection->fd, connection->tls_session, buffer, sizeof(buffer));
+        if (n <= 0)
+            return n;
 
         size_t offset = 0;
-        while (offset < (size_t)received)
+        while (offset < (size_t)n)
         {
-            ssize_t consumed = nghttp2_session_mem_recv(connection.session, buffer + offset, (size_t)received - offset);
-            if (consumed < 0)
-            {
-                result = cHTTPX_ERR_PROTOCOL;
-                goto done;
-            }
-            if (consumed == 0)
-            {
-                result = cHTTPX_ERR_PROTOCOL;
-                goto done;
-            }
+            ssize_t consumed = nghttp2_session_mem_recv(connection->session, buffer + offset, (size_t)n - offset);
+            if (consumed <= 0)
+                return cHTTPX_ERR_PROTOCOL;
             offset += (size_t)consumed;
         }
-
-        if (h2_process_ready(&connection) != 0)
-        {
-            result = cHTTPX_ERR_PROTOCOL;
-            break;
-        }
-
-        if (nghttp2_session_send(connection.session) != 0)
-        {
-            result = cHTTPX_ERR_IO;
-            break;
-        }
-        h2_websocket_cleanup_outgoing(&connection, false);
+        if (h2_process_ready(connection) != 0)
+            return cHTTPX_ERR_PROTOCOL;
     }
+    return cHTTPX_OK;
+}
 
-done:
-    nghttp2_session_del(connection.session);
-    connection.session = NULL;
-    h2_websocket_cleanup_outgoing(&connection, true);
+int _chttpx_http2_step(chttpx_h2_server_t** state, chttpx_serv_t* server, chttpx_socket_t fd, void* tls, const char* ip)
+{
+    if (!*state)
+    {
+        *state = calloc(1, sizeof(**state));
+        if (!*state)
+            return cHTTPX_ERR_MEMORY;
+        (*state)->nonblocking = true;
+        int result = h2_init(*state, server, fd, tls, ip);
+        if (result != cHTTPX_OK)
+            return result;
+    }
+    return h2_drive(*state);
+}
+
+int _chttpx_http2_serve(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session)
+{
+    if (!server)
+        return cHTTPX_ERR_INVALID_ARGUMENT;
+    chttpx_h2_server_t* connection = calloc(1, sizeof(*connection));
+    if (!connection)
+        return cHTTPX_ERR_MEMORY;
+    int result = h2_init(connection, server, client_fd, tls_session, cHTTPX_ClientInetIP(client_fd));
+    if (result == cHTTPX_OK)
+        result = h2_drive(connection);
+    _chttpx_http2_destroy(connection);
     return result;
 }
 
@@ -1534,6 +1659,8 @@ static int h2_connect(const chttpx_h2_url_t* remote, chttpx_socket_t* connected)
 
         if (connect(fd, current->ai_addr, (int)current->ai_addrlen) == 0)
         {
+            int enabled = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
             *connected = fd;
             final_result = cHTTPX_OK;
             break;
@@ -1617,7 +1744,7 @@ static int h2_client_header(nghttp2_session* session, const nghttp2_frame* frame
     (void)session;
     (void)flags;
     chttpx_h2_client_t* client = user_data;
-    if (!client || !frame || frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_RESPONSE)
+    if (!client || !frame || frame->hd.stream_id != client->stream_id || frame->hd.type != NGHTTP2_HEADERS || frame->headers.cat != NGHTTP2_HCAT_RESPONSE)
         return 0;
 
     if (namelen == 7 && memcmp(name, ":status", 7) == 0)
@@ -1647,14 +1774,10 @@ static int h2_client_header(nghttp2_session* session, const nghttp2_frame* frame
         if (namelen == 14 && memcmp(name, "content-length", 14) == 0)
             return 0;
 
-        if (client->headers_count < MAX_HEADERS && namelen < MAX_HEADER_NAME && valuelen < MAX_HEADER_VALUE)
-        {
-            chttpx_header_t* header = &client->headers[client->headers_count++];
-            memcpy(header->name, name, namelen);
-            header->name[namelen] = '\0';
-            memcpy(header->value, value, valuelen);
-            header->value[valuelen] = '\0';
-        }
+        /* nghttp2 supplies NUL-terminated fields. Preserve duplicate headers. */
+        if (client->response->headers_count < MAX_HEADERS && namelen < MAX_HEADER_NAME && valuelen < MAX_HEADER_VALUE &&
+            cHTTPX_HeaderAdd(client->response, (const char*)name, (const char*)value) != 0)
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     return 0;
 }
@@ -1720,10 +1843,12 @@ static int h2_client_data(nghttp2_session* session, uint8_t flags, int32_t strea
 static int h2_client_stream_close(nghttp2_session* session, int32_t stream_id, uint32_t error_code, void* user_data)
 {
     (void)session;
-    (void)error_code;
     chttpx_h2_client_t* client = user_data;
     if (client && stream_id == client->stream_id)
+    {
+        client->stream_error = error_code;
         client->done = true;
+    }
     return 0;
 }
 
@@ -1758,53 +1883,37 @@ static ssize_t h2_client_body_read(nghttp2_session* session, int32_t stream_id, 
     return (ssize_t)take;
 }
 
-int _chttpx_http2_call(chttpx_request_t* source, const char* base_url, const chttpx_tls_client_config_t* tls_config,
-                       const char* method, const char* path, const void* body, size_t body_size, const char* content_type,
-                       chttpx_response_t* res)
+void _chttpx_http2_client_free(chttpx_h2_client_t* client)
 {
-    if (!source || !base_url || !method || !path || !res || (body_size && !body))
-        return cHTTPX_ERR_INVALID_ARGUMENT;
+    if (!client)
+        return;
+    if (client->session)
+        nghttp2_session_del(client->session);
+    free(client->body);
+    _chttpx_tls_client_close(client->tls_context, client->tls_session);
+    if (client->fd >= 0)
+        chttpx_close(client->fd);
+    free(client);
+}
 
-    chttpx_h2_url_t remote;
-    if (!h2_parse_url(base_url, &remote))
-        return cHTTPX_ERR_PROTOCOL;
-
-    chttpx_socket_t fd = -1;
-    int result = h2_connect(&remote, &fd);
+static int h2_client_init(chttpx_h2_client_t* client, const chttpx_h2_url_t* remote,
+                          const chttpx_tls_client_config_t* tls_config)
+{
+    client->fd = -1;
+    int result = h2_connect(remote, &client->fd);
     if (result != cHTTPX_OK)
         return result;
-
-    void* tls_context = NULL;
-    void* tls_session = NULL;
-    if (remote.tls)
+    if (remote->tls)
     {
-        result = _chttpx_tls_client_connect(fd, remote.host, tls_config, &tls_context, &tls_session);
+        result = _chttpx_tls_client_connect(client->fd, remote->host, tls_config, &client->tls_context, &client->tls_session);
         if (result != cHTTPX_OK)
-        {
-            chttpx_close(fd);
             return result;
-        }
     }
-
-    /*
-     * This state owns a fixed header table and is intentionally heap-backed.
-     * macOS pthreads have a smaller default stack than Linux pthreads, and
-     * placing this object on the stack can overflow ordinary caller threads.
-     */
-    chttpx_h2_client_t* client = calloc(1, sizeof(*client));
-    if (!client)
-    {
-        result = cHTTPX_ERR_MEMORY;
-        goto done;
-    }
-    client->fd = fd;
-    client->tls_session = tls_session;
 
     nghttp2_session_callbacks* callbacks = NULL;
     if (nghttp2_session_callbacks_new(&callbacks) != 0)
     {
-        result = cHTTPX_ERR_MEMORY;
-        goto done;
+        return cHTTPX_ERR_MEMORY;
     }
 
     nghttp2_session_callbacks_set_send_callback(callbacks, h2_client_send);
@@ -1815,16 +1924,73 @@ int _chttpx_http2_call(chttpx_request_t* source, const char* base_url, const cht
     if (nghttp2_session_client_new(&client->session, callbacks, client) != 0)
     {
         nghttp2_session_callbacks_del(callbacks);
-        result = cHTTPX_ERR_MEMORY;
-        goto done;
+        return cHTTPX_ERR_MEMORY;
     }
     nghttp2_session_callbacks_del(callbacks);
 
-    if (nghttp2_submit_settings(client->session, NGHTTP2_FLAG_NONE, NULL, 0) != 0)
+    nghttp2_settings_entry settings = {NGHTTP2_SETTINGS_ENABLE_PUSH, 0};
+    if (nghttp2_submit_settings(client->session, NGHTTP2_FLAG_NONE, &settings, 1) != 0)
     {
-        result = cHTTPX_ERR_PROTOCOL;
-        goto done;
+        return cHTTPX_ERR_PROTOCOL;
     }
+
+    return cHTTPX_OK;
+}
+
+/* One idle session per AppRemote registration, including its TLS config.
+ * Checkout transfers exclusive ownership. A concurrent caller opens its own
+ * connection. Discard stale sockets before sending and never replay a call. */
+static chttpx_h2_client_t* h2_checkout(chttpx_h2_client_t** idle)
+{
+    if (!idle)
+        return NULL;
+    chttpx_h2_client_t* client = __atomic_exchange_n(idle, NULL, __ATOMIC_ACQ_REL);
+    if (!client)
+        return NULL;
+    struct timespec now;
+    struct pollfd fd = {.fd = client->fd, .events = POLLIN};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec - client->idle_since >= 10 || poll(&fd, 1, 0) != 0)
+    {
+        _chttpx_http2_client_free(client);
+        return NULL;
+    }
+    return client;
+}
+
+int _chttpx_http2_call(chttpx_request_t* source, const char* base_url, const chttpx_tls_client_config_t* tls_config,
+                       const char* method, const char* path, const void* body, size_t body_size, const char* content_type,
+                       chttpx_response_t* res)
+{
+    return _chttpx_http2_call_cached(NULL, source, base_url, tls_config, method, path, body, body_size, content_type, res);
+}
+
+int _chttpx_http2_call_cached(chttpx_h2_client_t** idle, chttpx_request_t* source, const char* base_url, const chttpx_tls_client_config_t* tls_config,
+                       const char* method, const char* path, const void* body, size_t body_size, const char* content_type,
+                       chttpx_response_t* res)
+{
+    if (!source || !base_url || !method || !path || !res || (body_size && !body))
+        return cHTTPX_ERR_INVALID_ARGUMENT;
+
+    chttpx_h2_url_t remote;
+    if (!h2_parse_url(base_url, &remote))
+        return cHTTPX_ERR_PROTOCOL;
+
+    int result = cHTTPX_OK;
+    chttpx_h2_client_t* client = h2_checkout(idle);
+    if (!client)
+    {
+        client = calloc(1, sizeof(*client));
+        if (!client)
+            return cHTTPX_ERR_MEMORY;
+        result = h2_client_init(client, &remote, tls_config);
+        if (result != cHTTPX_OK)
+            goto done;
+    }
+    client->done = false;
+    client->stream_error = 0;
+    client->status = 0;
+    client->content_type[0] = '\0';
+    client->body_size = client->body_capacity = 0;
 
     char full_path[CHTTPX_MAX_PATH];
     if (remote.base_path[0] && strcmp(remote.base_path, "/") != 0)
@@ -1907,10 +2073,12 @@ int _chttpx_http2_call(chttpx_request_t* source, const char* base_url, const cht
         goto done;
     }
 
+    memset(res, 0, sizeof(*res));
+    client->response = res;
     unsigned char buffer[BUFFER_SIZE];
     while (!client->done)
     {
-        int received = _chttpx_io_recv(fd, tls_session, buffer, sizeof(buffer));
+        int received = _chttpx_io_recv(client->fd, client->tls_session, buffer, sizeof(buffer));
         if (received <= 0)
         {
             result = received == cHTTPX_ERR_TIMEOUT ? cHTTPX_ERR_TIMEOUT : cHTTPX_ERR_IO;
@@ -1936,40 +2104,40 @@ int _chttpx_http2_call(chttpx_request_t* source, const char* base_url, const cht
         }
     }
 
-    if (client->status < 100 || client->status > 599)
+    if (client->stream_error || client->status < 100 || client->status > 599)
     {
         result = cHTTPX_ERR_PROTOCOL;
         goto done;
     }
 
-    *res = cHTTPX_ResBinary((uint16_t)client->status, h2_stable_content_type(client->content_type), client->body, client->body_size);
-    if (!res->status)
+    res->status = client->status;
+    res->content_type = h2_stable_content_type(client->content_type);
+    if (client->body_size)
     {
-        result = cHTTPX_ERR_MEMORY;
-        goto done;
+        res->body = client->body;
+        res->body_size = client->body_size;
+        res->body_ownership = cHTTPX_BODY_OWNED;
+        client->body = NULL;
     }
+    else
+    {
+        free(client->body);
+        client->body = NULL;
+    }
+    client->response = NULL;
 
-    for (size_t i = 0; i < client->headers_count; i++)
+    struct timespec now;
+    if (idle && nghttp2_session_check_request_allowed(client->session) &&
+        nghttp2_session_want_read(client->session) && !nghttp2_session_want_write(client->session) &&
+        clock_gettime(CLOCK_MONOTONIC, &now) == 0)
     {
-        if (cHTTPX_HeaderAdd(res, client->headers[i].name, client->headers[i].value) != 0)
-        {
-            cHTTPX_ResponseCleanup(res);
-            memset(res, 0, sizeof(*res));
-            result = cHTTPX_ERR_LIMIT;
-            goto done;
-        }
+        client->idle_since = now.tv_sec;
+        client = __atomic_exchange_n(idle, client, __ATOMIC_ACQ_REL);
     }
-    result = cHTTPX_OK;
 
 done:
-    if (client)
-    {
-        if (client->session)
-            nghttp2_session_del(client->session);
-        free(client->body);
-        free(client);
-    }
-    _chttpx_tls_client_close(tls_context, tls_session);
-    chttpx_close(fd);
+    if (result != cHTTPX_OK && client->response)
+        memset(res, 0, sizeof(*res));
+    _chttpx_http2_client_free(client);
     return result;
 }

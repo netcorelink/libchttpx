@@ -21,6 +21,7 @@
  */
 
 #include "cHTTPX_headers.h"
+#include "cHTTPX_internal.h"
 
 #include "cHTTPX_crosspltm.h"
 
@@ -140,33 +141,22 @@ const char* cHTTPX_ClientIP(chttpx_request_t* req)
     return ip;
 }
 
-/**
- * Append one parsed header to the request (truncates overlong name/value).
- *
- * @param req Request to update.
- * @param name Header name.
- * @param value Header value.
- * @return 1 on success, 0 when MAX_HEADERS is reached.
- */
-static int add_header(chttpx_request_t* req, const char* name, const char* value)
+/* Both transports validate and copy each field into its final slot once. */
+int _chttpx_append_header(chttpx_request_t* req, const char* name, size_t name_len, const char* value, size_t value_len)
 {
-    if (req->headers_count >= MAX_HEADERS)
-        return 0;
+    if (name_len >= MAX_HEADER_NAME || !valid_header_name(name, name_len))
+        return 400;
+    if (value_len >= MAX_HEADER_VALUE || req->headers_count >= MAX_HEADERS)
+        return 431;
+    if (!valid_header_value(value, value_len))
+        return 400;
 
-    chttpx_header_t* h = &req->headers[req->headers_count++];
-
-    size_t len_name = strlen(name);
-    if (len_name >= MAX_HEADER_NAME)
-        len_name = MAX_HEADER_NAME - 1;
-    memcpy(h->name, name, len_name);
-    h->name[len_name] = '\0';
-
-    size_t len_value = strlen(value);
-    if (len_value >= MAX_HEADER_VALUE)
-        len_value = MAX_HEADER_VALUE - 1;
-    memcpy(h->value, value, len_value);
-    h->value[len_value] = '\0';
-    return 1;
+    chttpx_header_t* field = &req->headers[req->headers_count++];
+    memcpy(field->name, name, name_len);
+    field->name[name_len] = '\0';
+    memcpy(field->value, value, value_len);
+    field->value[value_len] = '\0';
+    return 0;
 }
 
 static int valid_header_name(const char* name, size_t length)
@@ -283,12 +273,6 @@ void _parse_req_headers(chttpx_request_t* req, char* buffer, size_t buffer_len)
         }
 
         size_t name_len = (size_t)(colon - line_start);
-        if (!valid_header_name(line_start, name_len) || name_len >= MAX_HEADER_NAME)
-        {
-            req->_parse_status = 400;
-            return;
-        }
-
         char* value_start = colon + 1;
         size_t value_len = line_len - name_len - 1;
         while (value_len > 0 && (*value_start == ' ' || *value_start == '\t'))
@@ -299,30 +283,9 @@ void _parse_req_headers(chttpx_request_t* req, char* buffer, size_t buffer_len)
         while (value_len > 0 && (value_start[value_len - 1] == ' ' || value_start[value_len - 1] == '\t'))
             value_len--;
 
-        if (value_len >= MAX_HEADER_VALUE)
-        {
-            req->_parse_status = 431;
+        req->_parse_status = _chttpx_append_header(req, line_start, name_len, value_start, value_len);
+        if (req->_parse_status)
             return;
-        }
-
-        if (!valid_header_value(value_start, value_len))
-        {
-            req->_parse_status = 400;
-            return;
-        }
-
-        char name_buf[MAX_HEADER_NAME];
-        char value_buf[MAX_HEADER_VALUE];
-        memcpy(name_buf, line_start, name_len);
-        name_buf[name_len] = '\0';
-        memcpy(value_buf, value_start, value_len);
-        value_buf[value_len] = '\0';
-
-        if (!add_header(req, name_buf, value_buf))
-        {
-            req->_parse_status = 431;
-            return;
-        }
 
         line_start = newline + 1;
     }

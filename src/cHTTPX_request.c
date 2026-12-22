@@ -213,13 +213,14 @@ void* cHTTPX_Alloc(chttpx_request_t* req, size_t size)
  */
 char* cHTTPX_Strdup(chttpx_request_t* req, const char* str)
 {
-    if (!str)
+    if (!req || !str)
         return NULL;
-
-    size_t size = strlen(str) + 1;
-    char* copy = cHTTPX_Alloc(req, size);
-    if (copy)
-        memcpy(copy, str, size);
+    char* copy = strdup(str);
+    if (copy && cHTTPX_Defer(req, copy, free) != 0)
+    {
+        free(copy);
+        return NULL;
+    }
     return copy;
 }
 

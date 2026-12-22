@@ -21,6 +21,7 @@
  */
 
 #include "cHTTPX_queries.h"
+#include "cHTTPX_internal.h"
 
 #include "cHTTPX_crosspltm.h"
 
@@ -53,19 +54,39 @@ const char* cHTTPX_Query(chttpx_request_t* req, const char* name)
     return NULL;
 }
 
-/**
- * Parse a URL query string into the request query table.
- *
- * @param req Request to populate.
- * @param query Mutable query substring (ampersand-separated pairs).
- */
-void _parse_req_query(chttpx_request_t* req, char* query)
+static void parse_query(chttpx_request_t* req, char* query, bool inplace)
 {
-    if (!req || !query)
+    if (!req || !query || !*query)
         return;
 
-    char* token = query;
-    while (token && *token)
+    size_t pairs = 0;
+    bool has_equals = false;
+    for (const char* p = query; *p; ++p)
+    {
+        if (*p == '&')
+            has_equals = false;
+        else if (*p == '=' && !has_equals)
+        {
+            has_equals = true;
+            pairs++;
+        }
+    }
+    if (!pairs)
+        return;
+    if (pairs > SIZE_MAX / sizeof(*req->query) - req->query_count)
+    {
+        req->_parse_status = 500;
+        return;
+    }
+    chttpx_query_t* table = realloc(req->query, sizeof(*table) * (req->query_count + pairs));
+    if (!table)
+    {
+        req->_parse_status = 500;
+        return;
+    }
+    req->query = table;
+
+    for (char* token = query; token && *token;)
     {
         char* next = strchr(token, '&');
         if (next)
@@ -73,38 +94,36 @@ void _parse_req_query(chttpx_request_t* req, char* query)
         char* eq = strchr(token, '=');
         if (eq)
         {
-            *eq = '\0';
-            chttpx_query_t* resized = realloc(req->query, sizeof(chttpx_query_t) * (req->query_count + 1));
-            if (!resized)
+            *eq++ = '\0';
+            size_t n = (size_t)(eq - token);
+            size_t v = next ? (size_t)(next - eq) : strlen(eq) + 1;
+            char* name = inplace ? token : malloc(n);
+            char* value = inplace ? eq : malloc(v);
+            if (!name || !value || !cHTTPX_UrlDecode(name, n, token, true) || !cHTTPX_UrlDecode(value, v, eq, true))
             {
-                req->_parse_status = 500;
+                req->_parse_status = name && value ? 400 : 500;
+                if (!inplace)
+                {
+                    free(name);
+                    free(value);
+                }
                 return;
             }
-            req->query = resized;
-
-            size_t name_size = strlen(token) + 1;
-            size_t value_size = strlen(eq + 1) + 1;
-            req->query[req->query_count].name = malloc(name_size);
-            req->query[req->query_count].value = malloc(value_size);
-            if (!req->query[req->query_count].name || !req->query[req->query_count].value)
-            {
-                free(req->query[req->query_count].name);
-                free(req->query[req->query_count].value);
-                req->_parse_status = 500;
-                return;
-            }
-            if (!cHTTPX_UrlDecode(req->query[req->query_count].name, name_size, token, true) ||
-                !cHTTPX_UrlDecode(req->query[req->query_count].value, value_size, eq + 1, true))
-            {
-                free(req->query[req->query_count].name);
-                free(req->query[req->query_count].value);
-                req->_parse_status = 400;
-                return;
-            }
-            req->query_count++;
+            table[req->query_count++] = (chttpx_query_t){.name = name, .value = value};
         }
         token = next;
     }
+}
+
+void _chttpx_query_inplace(chttpx_request_t* req, char* query)
+{
+    parse_query(req, query, true);
+}
+
+/* Public parser callers retain individually allocated names and values. */
+void _parse_req_query(chttpx_request_t* req, char* query)
+{
+    parse_query(req, query, false);
 }
 
 /**

@@ -25,6 +25,7 @@ int main(int argc, char** argv)
 
     chttpx_config_t config = cHTTPX_DefaultConfig();
     config.port = 0;
+    config.metrics_enabled = true;
     config.tls.enabled = true;
     config.tls.cert_file = argv[1];
     config.tls.key_file = argv[2];
@@ -69,6 +70,17 @@ int main(int argc, char** argv)
     assert(response.body_size == strlen("{\"secure\":true}"));
     assert(memcmp(response.body, "{\"secure\":true}", response.body_size) == 0);
     cHTTPX_ResponseCleanup(&response);
+
+    chttpx_metrics_t before, after;
+    assert(cHTTPX_ServerMetrics(server, &before) == cHTTPX_OK);
+    assert(cHTTPX_CallEx(&source, "trusted", cHTTPX_MethodGet, "/health", &options, &response) == cHTTPX_OK);
+    assert(response.status == cHTTPX_StatusOK && response.body_size == strlen("{\"secure\":true}"));
+    cHTTPX_ResponseCleanup(&response);
+    assert(cHTTPX_ServerMetrics(server, &after) == cHTTPX_OK);
+    assert(after.connections_accepted_total == before.connections_accepted_total);
+    assert(after.requests_total == before.requests_total + 1);
+    assert(cHTTPX_CallEx(&source, "untrusted", cHTTPX_MethodGet, "/health", &options, &rejected) == cHTTPX_ERR_TLS);
+    cHTTPX_ResponseCleanup(&rejected);
 
     cHTTPX_AppShutdown(&app);
     puts("TLS integration test passed");
