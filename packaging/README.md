@@ -5,7 +5,12 @@ The release job publishes the amd64 index to the `packages` branch. It signs
 the index and the package checksums through this chain, as described in
 [apt-secure](https://manpages.debian.org/bookworm/apt/apt-secure.8.en.html).
 
-Before a release, configure these GitHub Actions settings for the repository.
+The GitHub release includes standalone Linux and macOS downloads. While
+`APT_SIGNING_FINGERPRINT` is unset, publication leaves the `packages` branch
+and Pages untouched. To enable signed APT updates, configure the secrets
+first and set the fingerprint last. A missing key or failed signature check
+then stops publication. To add an existing release to APT, run the Release
+workflow on `main` with its existing version tag.
 
 | Setting | Type | Value |
 | --- | --- | --- |

@@ -176,7 +176,7 @@ jobs:
   build-macos:
     needs: decide
     if: needs.decide.outputs.should_release == 'true'
-    runs-on: macos-14
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
@@ -240,7 +240,12 @@ jobs:
             -exec cp {} dist/packages/ \;
           ls -lh libchttpx-dev.tar.gz libchttpx-macos-*.tar.gz dist/packages
 
+      - name: Report deferred APT publication
+        if: vars.APT_SIGNING_FINGERPRINT == ''
+        run: echo "::notice::Publishing GitHub assets only. Configure the archive key and APT_SIGNING_FINGERPRINT to enable signed APT updates."
+
       - name: Checkout APT repository
+        if: vars.APT_SIGNING_FINGERPRINT != ''
         uses: actions/checkout@v4
         with:
           ref: packages
@@ -248,6 +253,7 @@ jobs:
           fetch-depth: 0
 
       - name: Stage Debian package
+        if: vars.APT_SIGNING_FINGERPRINT != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -258,6 +264,7 @@ jobs:
           cp dist/packages/libchttpx-dev_*_amd64.deb "$pool/"
 
       - name: Sign and verify APT metadata
+        if: vars.APT_SIGNING_FINGERPRINT != ''
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
           APT_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
@@ -269,10 +276,15 @@ jobs:
         with:
           tag_name: ${{ needs.decide.outputs.version_tag }}
           name: libchttpx ${{ needs.decide.outputs.version_tag }}
+          fail_on_unmatched_files: true
           files: |
             libchttpx-dev.tar.gz
-            libchttpx-macos-*.tar.gz
-            dist/packages/*
+            libchttpx-macos-10.15-x86_64.tar.gz
+            libchttpx-macos-11-arm64.tar.gz
+            dist/packages/*.deb
+            dist/packages/*.rpm
+            dist/packages/*.pkg.tar.zst
+            dist/packages/*.apk
           body: |
             <p align="center">
               <img alt="netcorelink" src="https://avatars.githubusercontent.com/u/252895549?s=400&u=6c747c431c2844620af7772fcd716ef423a6ab1d&v=4" height="150" />
@@ -284,30 +296,13 @@ jobs:
 
             ## Linux native packages
 
+            Download the matching package below. Run the command from the download directory.
+
+            ${{ vars.APT_SIGNING_FINGERPRINT && format('For signed APT setup, follow the [installation guide](https://github.com/netcorelink/libchttpx/blob/{0}/README.md#installation) with primary fingerprint `{1}`.', needs.decide.outputs.version_tag, vars.APT_SIGNING_FINGERPRINT) || 'The APT repository has not been updated for this release. Use the attached Debian package.' }}
+
             ```bash
-            # Debian / Ubuntu (APT repository)
-            export APT_SIGNING_FINGERPRINT="${{ vars.APT_SIGNING_FINGERPRINT }}"
-            (
-            set -euo pipefail
-            key=$(mktemp)
-            trap 'rm -f -- "$key"' EXIT
-            curl -fsSL https://netcorelink.github.io/libchttpx/apt/libchttpx.gpg -o "$key"
-            actual=$(gpg --batch --with-colons --show-keys "$key" | awk -F: '$1=="pub"{k=1} k && $1=="fpr"{print $10; k=0}')
-            expected=${APT_SIGNING_FINGERPRINT:?Set the fingerprint from the release}
-            [[ -n "$actual" && "$actual" == "${expected^^}" ]] || exit 1
-            sudo install -d -m 0755 /etc/apt/keyrings
-            sudo install -m 0644 "$key" /etc/apt/keyrings/libchttpx.gpg
-            sudo tee /etc/apt/sources.list.d/libchttpx.sources >/dev/null <<'EOF'
-            Types: deb
-            URIs: https://netcorelink.github.io/libchttpx/apt
-            Suites: stable
-            Components: main
-            Architectures: amd64
-            Signed-By: /etc/apt/keyrings/libchttpx.gpg
-            EOF
-            sudo apt update
-            sudo apt install libchttpx-dev
-            )
+            # Debian / Ubuntu
+            sudo apt install ./libchttpx-dev_*_amd64.deb
 
             # Fedora / RHEL
             sudo dnf install ./libchttpx-dev-*.rpm
@@ -329,6 +324,7 @@ jobs:
             ```
 
       - name: Publish signed APT repository
+        if: vars.APT_SIGNING_FINGERPRINT != ''
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.decide.outputs.version_tag }}
@@ -351,6 +347,7 @@ jobs:
           fi
 
       - name: Refresh GitHub Pages
+        if: vars.APT_SIGNING_FINGERPRINT != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
