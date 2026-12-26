@@ -6,6 +6,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 
 enum { WARMUP = 120, CLIENTS = 8 };
 
@@ -356,6 +357,21 @@ int main(void)
     assert(cHTTPX_Get(&router, "/json", serve_json));
     assert(cHTTPX_Get(&router, "/binary", serve_binary));
     assert(cHTTPX_AppStart(&app) == cHTTPX_OK);
+
+    if (getenv("BENCH_PARALLEL_ONLY"))
+    {
+        measure_parallel();
+        cHTTPX_AppShutdown(&app);
+        return 0;
+    }
+
+    if (getenv("BENCH_CLOSE_ONLY"))
+    {
+        measure_http("json_close", 0, false, true);
+        measure_http("bin64k_close", 0, true, true);
+        cHTTPX_AppShutdown(&app);
+        return 0;
+    }
 
     client_t local = {.fd = -1};
     measure("alloc4", 0, &local, allocate_four);
