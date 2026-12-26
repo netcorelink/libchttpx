@@ -435,22 +435,50 @@ static int append_response_header(char* buffer, size_t capacity, size_t* length,
     return 1;
 }
 
-/**
- * Send an HTTP response to a connected client socket.
- * @param req Pointer to the HTTP request.
- * @param res httpx_response_t structure containing status, content type, and body.
- * @param client_fd File descriptor of the connected client socket.
- *
- * This function serializes the application response for the HTTP/2 transport.
- */
-static int build_response_buffer(chttpx_request_t* req, const chttpx_response_t* res, char** output, size_t* output_size)
+/* Connection options may occur on multiple lines or in a comma-separated list. */
+static bool wants_close(const chttpx_header_t* fields, size_t count)
 {
-    if (!req || !res || !output || !output_size)
-        return cHTTPX_ERR_INVALID_ARGUMENT;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (strcasecmp(fields[i].name, "Connection"))
+            continue;
 
-    *output = NULL;
-    *output_size = 0;
+        const char* token = fields[i].value;
+        while (*token)
+        {
+            token += strspn(token, ", \t");
+            size_t length = strcspn(token, ", \t");
+            if ((length == 5 && !strncasecmp(token, "close", 5)) ||
+                (length == 7 && !strncasecmp(token, "upgrade", 7)))
+                return true;
+
+            token += length;
+        }
+    }
+
+    return false;
+}
+
+/* The transport owns framing. Never send a second, conflicting length or
+ * connection policy alongside the one used by the event loop. */
+static bool framing_header(const char* name)
+{
+    return !strcasecmp(name, "Connection") ||
+           !strcasecmp(name, "Content-Length") ||
+           !strcasecmp(name, "Transfer-Encoding");
+}
+
+static int build_response_buffer(chttpx_request_t* req, chttpx_response_t* res, chttpx_output_t* output)
+{
     chttpx_serv_t* server = req->_server;
+    bool http11 = !strcmp(req->protocol, "HTTP/1.1");
+    bool no_body = res->status < 200 || res->status == 204 || res->status == 304;
+    bool head = req->method && !strcmp(req->method, "HEAD");
+    bool send_body = !head && !no_body;
+
+    if (!http11 || res->status < 200 || wants_close(res->headers, res->headers_count))
+        output->keep_alive = false;
+
     size_t capacity = 1024;
     for (size_t i = 0; i < res->headers_count; i++)
     {
@@ -460,6 +488,7 @@ static int build_response_buffer(chttpx_request_t* req, const chttpx_response_t*
             return cHTTPX_ERR_LIMIT;
         capacity += name_size + value_size + 4;
     }
+
     if (server && server->cors.enabled)
     {
         size_t methods_size = server->cors.methods ? strlen(server->cors.methods) : 0;
@@ -469,66 +498,95 @@ static int build_response_buffer(chttpx_request_t* req, const chttpx_response_t*
         capacity += methods_size + headers_size + MAX_HEADER_VALUE + 512;
     }
 
-    char small_header[1536];
-    char* header = capacity <= sizeof(small_header) ? small_header : malloc(capacity);
-    if (!header)
-        return cHTTPX_ERR_MEMORY;
+    size_t payload_size = send_body && !res->_file_stream ? res->body_size : 0;
+    bool transfer_body = payload_size && !output->standalone &&
+                         res->body_ownership == cHTTPX_BODY_OWNED &&
+                         (!req->_tls_session || payload_size > 1024);
+
+    if (payload_size > SIZE_MAX - capacity || (payload_size && !res->body))
+        return cHTTPX_ERR_LIMIT;
+
+    size_t required = capacity + (transfer_body ? 0 : payload_size);
+    if (output->capacity < required)
+    {
+        char* buffer = realloc(output->data, required);
+        if (!buffer)
+            return cHTTPX_ERR_MEMORY;
+
+        output->data = buffer;
+        output->capacity = required;
+    }
+
+    char* header = output->data;
     size_t length = 0;
     const char* allowed_origin = server && server->cors.enabled ? _chttpx_allowed_origin(server, cHTTPX_HeaderGet(req, "Origin")) : NULL;
-    const char* response_protocol = strcmp(req->protocol, "HTTP/1.1") == 0 ? "HTTP/1.1" : "HTTP/2";
-
+    const char* protocol = http11 ? "HTTP/1.1" : (!strcmp(req->protocol, "HTTP/1.0") ? "HTTP/1.0" : "HTTP/2");
     uint64_t content_length = res->_file_stream ? res->_file_size : (uint64_t)res->body_size;
-    if (!append_response_header(header, capacity, &length, "%s %d %s\r\nContent-Type: %s\r\nContent-Length: %llu\r\n", response_protocol, res->status, cHTTPX_StatusReason((uint16_t)res->status), res->content_type ? res->content_type : cHTTPX_CTYPE_OCTET, (unsigned long long)content_length))
-        goto limit_error;
 
-    if (strcmp(response_protocol, "HTTP/1.1") == 0 && !append_response_header(header, capacity, &length, "Connection: close\r\n"))
-        goto limit_error;
+    if (!append_response_header(header, capacity, &length, "%s %d %s\r\nContent-Type: %s\r\n",
+                                protocol, res->status, cHTTPX_StatusReason((uint16_t)res->status),
+                                res->content_type ? res->content_type : cHTTPX_CTYPE_OCTET))
+        return cHTTPX_ERR_LIMIT;
 
-    if (!res->_file_stream &&
+    if (!no_body && !append_response_header(header, capacity, &length, "Content-Length: %llu\r\n",
+                                             (unsigned long long)content_length))
+        return cHTTPX_ERR_LIMIT;
+
+    if (http11 && !output->keep_alive && !append_response_header(header, capacity, &length, "Connection: close\r\n"))
+        return cHTTPX_ERR_LIMIT;
+
+    if (!res->_file_stream && (!res->body_size || res->body) &&
         !append_response_header(header, capacity, &length, "Etag: \"%llx\"\r\n",
                                 (unsigned long long)_chttpx_etag_hash(res->body, res->body_size)))
-        goto limit_error;
+        return cHTTPX_ERR_LIMIT;
 
     if (allowed_origin)
     {
-        if (!append_response_header(header, capacity, &length, "Access-Control-Allow-Origin: %s\r\nAccess-Control-Allow-Methods: %s\r\nAccess-Control-Allow-Headers: %s\r\nAccess-Control-Allow-Credentials: true\r\n", allowed_origin, server->cors.methods, server->cors.headers))
-            goto limit_error;
+        if (!append_response_header(header, capacity, &length,
+                                    "Access-Control-Allow-Origin: %s\r\n"
+                                    "Access-Control-Allow-Methods: %s\r\n"
+                                    "Access-Control-Allow-Headers: %s\r\n"
+                                    "Access-Control-Allow-Credentials: true\r\n",
+                                    allowed_origin, server->cors.methods, server->cors.headers))
+            return cHTTPX_ERR_LIMIT;
     }
 
     if (req->request_id[0] && !append_response_header(header, capacity, &length, "X-Request-ID: %s\r\n", req->request_id))
-        goto limit_error;
+        return cHTTPX_ERR_LIMIT;
 
     for (size_t i = 0; i < res->headers_count; i++)
-        if (!append_response_header(header, capacity, &length, "%s: %s\r\n", res->headers[i].name, res->headers[i].value))
-            goto limit_error;
+    {
+        const chttpx_header_t* field = &res->headers[i];
+        if (framing_header(field->name))
+            continue;
+
+        if (!append_response_header(header, capacity, &length, "%s: %s\r\n", field->name, field->value))
+            return cHTTPX_ERR_LIMIT;
+    }
 
     if (!append_response_header(header, capacity, &length, "\r\n"))
-        goto limit_error;
-    size_t payload_size = res->_file_stream ? 0 : res->body_size;
-    if (payload_size > SIZE_MAX - length)
-        goto limit_error;
+        return cHTTPX_ERR_LIMIT;
 
-    size_t total = length + payload_size;
-    char* response = malloc(total ? total : 1);
-    if (!response)
+    output->size = length;
+    if (transfer_body)
     {
-        if (header != small_header)
-            free(header);
-        return cHTTPX_ERR_MEMORY;
+        output->body = res->body;
+        output->body_size = payload_size;
+        res->body_ownership = cHTTPX_BODY_BORROWED;
     }
-    memcpy(response, header, length);
-    if (res->body && payload_size)
-        memcpy(response + length, res->body, payload_size);
-    if (header != small_header)
-        free(header);
-    *output = response;
-    *output_size = total;
-    return cHTTPX_OK;
+    else if (payload_size)
+    {
+        memcpy(header + length, res->body, payload_size);
+        output->size += payload_size;
+    }
+    else if (send_body && res->_file_stream && res->_file_size && !output->standalone)
+    {
+        output->file = res->_file_stream;
+        output->remaining = res->_file_size;
+        res->_file_stream = NULL;
+    }
 
-limit_error:
-    if (header != small_header)
-        free(header);
-    return cHTTPX_ERR_LIMIT;
+    return cHTTPX_OK;
 }
 
 /* Handle browser CORS preflight without hijacking ordinary OPTIONS routes. */
@@ -656,7 +714,9 @@ static void set_request_language(chttpx_request_t* req, const char* header)
             *dash = '\0';
         if (quality > best_quality && language_allowed(server, item))
         {
-            snprintf(req->language, sizeof(req->language), "%s", item);
+            size_t bytes = strnlen(item, sizeof(req->language) - 1);
+            memcpy(req->language, item, bytes);
+            req->language[bytes] = '\0';
             best_quality = quality;
         }
         if (!end)
@@ -681,37 +741,89 @@ static void close_prefetched_stream(void* resource)
  *
  * @param req Current HTTP request.
  */
-void _chttpx_free_request(chttpx_request_t* req, bool owns_body)
+static void free_request(chttpx_request_t* req, bool owns_body, bool owns_line)
 {
     if (!req)
         return;
+
     cHTTPX_RequestCleanup(req);
     chttpx_free_req_cookie(req);
-    free(req->method);
-    free(req->path);
+
+    if (owns_line)
+    {
+        free(req->method);
+        free(req->path);
+    }
+
     if (owns_body)
         free(req->body);
+
     free(req->query);
     free(req);
 }
 
-/**
- * Parse prefetched request.
- *
- * @param server HTTP server instance.
- * @param client_fd Parameter `client_fd`.
- * @param tls_session Parameter `tls_session`.
- * @param headers Parameter `headers`.
- * @param header_size Parameter `header_size`.
- * @param body Parameter `body`.
- * @param body_size Parameter `body_size`.
- * @param body_stream Parameter `body_stream`.
- * @param content_length Parameter `content_length`.
- * @return Open temporary file or NULL on failure.
- */
-static chttpx_request_t* parse_prefetched_request(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session, char* headers, size_t header_size, unsigned char* body, size_t body_size, FILE* body_stream, size_t content_length, const char* client_ip)
+void _chttpx_free_request(chttpx_request_t* req, bool owns_body)
 {
-    chttpx_request_t* req = calloc(1, sizeof(*req));
+    free_request(req, owns_body, true);
+}
+
+/* Runtime headers remain private to this request until all cleanup callbacks
+ * have run. The standalone adapter also accepts buffers reused by its caller. */
+static int parse_request_line(chttpx_request_t* req, char* headers, size_t size, bool standalone)
+{
+    char* end = chttpx_memmem(headers, size, "\r\n", 2);
+    if (!end)
+        return cHTTPX_StatusBadRequest;
+
+    char* first = memchr(headers, ' ', (size_t)(end - headers));
+    if (!first || first == headers || first - headers >= 16)
+        return cHTTPX_StatusBadRequest;
+
+    char* path = first + 1;
+    char* second = memchr(path, ' ', (size_t)(end - path));
+    if (!second || second == path || second - path >= CHTTPX_MAX_PATH)
+        return cHTTPX_StatusBadRequest;
+
+    char* version = second + 1;
+    size_t version_length = (size_t)(end - version);
+    if (!version_length || version_length >= sizeof(req->protocol))
+        return cHTTPX_StatusBadRequest;
+
+    for (char* p = headers; p < end; ++p)
+    {
+        if (p != first && p != second && ((unsigned char)*p <= ' ' || *p == 0x7f))
+            return cHTTPX_StatusBadRequest;
+    }
+
+    if (!standalone && (version_length != 8 || memcmp(version, "HTTP/1.", 7) ||
+                        (version[7] != '1' && version[7] != '0')))
+        return cHTTPX_StatusBadRequest;
+
+    memcpy(req->protocol, version, version_length);
+    req->protocol[version_length] = '\0';
+
+    /* Standalone callers may reuse their input. The request allocation
+     * includes enough space for its private method and path in that case. */
+    char* line = standalone ? (char*)(req + 1) : headers;
+    if (standalone)
+        memcpy(line, headers, (size_t)(second - headers));
+
+    line[first - headers] = '\0';
+    line[second - headers] = '\0';
+    req->method = line;
+    req->path = line + (path - headers);
+
+    return 0;
+}
+
+static chttpx_request_t* parse_prefetched_request(chttpx_serv_t* server, chttpx_socket_t client_fd,
+                                                  void* tls_session, char* headers, size_t header_size,
+                                                  unsigned char* body, size_t body_size, FILE* body_stream,
+                                                  size_t content_length, const char* client_ip, bool standalone)
+{
+    size_t max_line = CHTTPX_MAX_PATH + 16;
+    size_t extra = standalone ? (header_size < max_line ? header_size : max_line) : 0;
+    chttpx_request_t* req = calloc(1, sizeof(*req) + extra);
     if (!req)
     {
         free(body);
@@ -720,6 +832,7 @@ static chttpx_request_t* parse_prefetched_request(chttpx_serv_t* server, chttpx_
         return NULL;
     }
 
+    strcpy(req->protocol, "HTTP/1.1");
     req->body = body;
     req->body_size = body_size;
     req->content_length = content_length;
@@ -738,27 +851,13 @@ static chttpx_request_t* parse_prefetched_request(chttpx_serv_t* server, chttpx_
         req->_multipart_stream = body_stream;
     }
 
-    char method[16];
-    char path[CHTTPX_MAX_PATH];
-    char protocol[16];
-    if (!headers || sscanf(headers, "%15s %4095s %15s", method, path, protocol) != 3)
-    {
-        strcpy(req->protocol, "HTTP/1.1");
-        req->_parse_status = cHTTPX_StatusBadRequest;
+    req->_parse_status = parse_request_line(req, headers, header_size, standalone);
+    if (req->_parse_status)
         return req;
-    }
-
-    req->method = strdup(method);
-    req->path = strdup(path);
-    if (!req->method || !req->path)
-    {
-        req->_parse_status = cHTTPX_StatusInternalServerError;
-        return req;
-    }
 
     if (client_ip)
         snprintf(req->client_ip, sizeof(req->client_ip), "%s", client_ip);
-    snprintf(req->protocol, sizeof(req->protocol), "%s", protocol);
+
     _parse_req_headers(req, headers, header_size);
     return req;
 }
@@ -966,15 +1065,13 @@ static int stream_file_response(chttpx_request_t* req, chttpx_response_t* res)
         return cHTTPX_ERR_IO;
     set_client_timeout(req->_server, req->client_fd);
 
-    char* header = NULL;
-    size_t header_size = 0;
-    int result = build_response_buffer(req, res, &header, &header_size);
-    if (result != cHTTPX_OK)
-        return result;
+    chttpx_output_t output = {.standalone = true};
+    int result = build_response_buffer(req, res, &output);
+    if (result == cHTTPX_OK)
+        result = _chttpx_io_send_all(req->client_fd, req->_tls_session, output.data, output.size);
 
-    result = _chttpx_io_send_all(req->client_fd, req->_tls_session, header, header_size);
-    free(header);
-    if (result != cHTTPX_OK)
+    free(output.data);
+    if (result != cHTTPX_OK || (req->method && !strcmp(req->method, "HEAD")))
         return result;
 
     for (;;)
@@ -998,13 +1095,19 @@ static int stream_file_response(chttpx_request_t* req, chttpx_response_t* res)
     return cHTTPX_OK;
 }
 
-int _chttpx_execute_prefetched(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session, char* headers, size_t header_size, unsigned char* body, size_t body_size, FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport, char** output, size_t* output_size)
+int _chttpx_execute_prefetched(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session,
+                               char* headers, size_t header_size, unsigned char* body, size_t body_size,
+                               FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport,
+                               char** output, size_t* output_size)
 {
     return _chttpx_execute_http1(server, client_fd, tls_session, headers, header_size, body, body_size, body_stream,
                                  content_length, stream_transport, output, output_size, cHTTPX_ClientInetIP(client_fd), NULL);
 }
 
-int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session, char* headers, size_t header_size, unsigned char* body, size_t body_size, FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport, char** output, size_t* output_size, const char* client_ip, char* upload_path)
+int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t client_fd, void* tls_session,
+                          char* headers, size_t header_size, unsigned char* body, size_t body_size,
+                          FILE* body_stream, size_t content_length, const chttpx_stream_transport_t* stream_transport,
+                          char** output, size_t* output_size, const char* client_ip, char* upload_path)
 {
     if (!server || !headers || !output || !output_size)
     {
@@ -1014,18 +1117,43 @@ int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t client_fd, void
         return cHTTPX_ERR_INVALID_ARGUMENT;
     }
 
-    *output = NULL;
-    *output_size = 0;
-    chttpx_request_t* req = parse_prefetched_request(server, client_fd, tls_session, headers, header_size, body, body_size, body_stream, content_length, client_ip);
-    if (!req)
-        return cHTTPX_ERR_MEMORY;
-    if (stream_transport)
-        req->_stream_transport = *stream_transport;
+    chttpx_output_t wire = {.standalone = true};
+    int result = _chttpx_serve_http1(server, client_fd, tls_session, headers, header_size,
+                                    body, body_size, body_stream, content_length, stream_transport,
+                                    &wire, client_ip, upload_path);
+    if (result != cHTTPX_OK)
+    {
+        free(wire.data);
+        wire.data = NULL;
+        wire.size = 0;
+    }
 
-    return _chttpx_execute_request(req, headers, header_size, upload_path, NULL, output, output_size);
+    *output = wire.data;
+    *output_size = wire.size;
+    return result;
 }
 
-int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_size, char* upload_path, chttpx_submit_fn submit, char** output, size_t* output_size)
+int _chttpx_serve_http1(chttpx_serv_t* server, chttpx_socket_t fd, void* tls, char* headers, size_t size,
+                         unsigned char* body, size_t body_size, FILE* stream, size_t length,
+                         const chttpx_stream_transport_t* transport, chttpx_output_t* output,
+                         const char* ip, char* upload_path)
+{
+    chttpx_request_t* req = parse_prefetched_request(server, fd, tls, headers, size, body, body_size,
+                                                    stream, length, ip, output->standalone);
+    if (!req)
+        return cHTTPX_ERR_MEMORY;
+
+    if (transport)
+        req->_stream_transport = *transport;
+
+    if (req->_parse_status || strcmp(req->protocol, "HTTP/1.1") || wants_close(req->headers, req->headers_count))
+        output->keep_alive = false;
+
+    return _chttpx_execute_request(req, headers, size, upload_path, NULL, output);
+}
+
+int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_size, char* upload_path,
+                            chttpx_submit_fn submit, chttpx_output_t* output)
 {
     chttpx_serv_t* server = req->_server;
     if (!req->_parse_status)
@@ -1049,7 +1177,12 @@ int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_
     if (req->_parse_status)
     {
         _chttpx_metrics_parser_failure(server);
-        const char* message = req->_parse_status == cHTTPX_StatusPayloadTooLarge ? "payload too large" : (req->_parse_status == cHTTPX_StatusInternalServerError ? "internal server error" : "invalid request");
+        const char* message = "invalid request";
+        if (req->_parse_status == cHTTPX_StatusPayloadTooLarge)
+            message = "payload too large";
+        else if (req->_parse_status == cHTTPX_StatusInternalServerError)
+            message = "internal server error";
+
         res = cHTTPX_ResError((uint16_t)req->_parse_status, message);
     }
     else if (!build_cors_preflight(req, &res))
@@ -1060,23 +1193,30 @@ int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_
     }
 
     int result = cHTTPX_OK;
-    if ((!submit && res._file_stream) || res._streaming_response)
+    if (output && req->_parse_status)
+        output->keep_alive = false;
+
+    if ((output && output->standalone && res._file_stream) || res._streaming_response)
     {
         if (res._file_stream)
             result = stream_file_response(req, &res);
         else if (req->_stream_transport.close)
             req->_stream_transport.close(req->_stream_transport.context);
-        if (!submit)
-            *output_size = SIZE_MAX;
+        if (output)
+        {
+            output->keep_alive = false;
+            output->size = SIZE_MAX;
+        }
     }
     else if (submit)
         result = submit(req, &res);
     else
-        result = build_response_buffer(req, &res, output, output_size);
+        result = build_response_buffer(req, &res, output);
 
     cHTTPX_ResponseCleanup(&res);
-    /* HTTP/2 keeps its body buffer on the stream. */
-    _chttpx_free_request(req, !submit);
+    /* Lines live in the connection, stream or request allocation itself.
+     * Only HTTP/1.1 transfers ownership of the body to the request. */
+    free_request(req, !submit, false);
     return result;
 }
 

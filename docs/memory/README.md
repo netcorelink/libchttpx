@@ -14,6 +14,8 @@ char* copy =
 
 Both are released automatically after the request.
 
+Each thread can retain up to 32 blocks of 32 bytes, 32 blocks of 128 bytes and four blocks of cleanup entries for reuse. The pool releases them when that thread exits. Larger allocations go directly to the system allocator. `cHTTPX_Alloc` still clears the requested bytes. Pointers returned by `cHTTPX_Detach` for these allocations remain compatible with `free`.
+
 ## Deferred cleanup
 
 ```c

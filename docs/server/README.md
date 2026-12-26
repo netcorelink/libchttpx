@@ -162,3 +162,11 @@ Synchronous handlers, including long-running SSE writers, occupy a worker until 
 ## HTTP model
 
 Cleartext listeners distinguish HTTP/1.1 from HTTP/2 prior knowledge (h2c). TLS listeners negotiate HTTP/2 using ALPN.
+
+### HTTP/1.1 persistent connections
+
+Clients can send up to 1,000 requests on one connection by default, including over TLS. The server processes requests in order and preserves any bytes already received for the next request. For responses with a body, clients should read the number of bytes in `Content-Length`. Waiting for EOF after every response will introduce a delay.
+
+To end the connection after a response, send `Connection: close` in the request or call `cHTTPX_HeaderAdd(res, "Connection", "close")` in the handler. The server generates the wire framing and connection headers. A parse error, the request limit or server shutdown also ends the connection.
+
+An idle connection counts towards `max_clients`. While waiting for the next request the lower nonzero value of `read_timeout_sec` and `idle_timeout_sec` applies. The event loop tracks socket deadlines in a timer wheel and releases the worker while waiting.

@@ -21,8 +21,30 @@ int _chttpx_append_header(chttpx_request_t* req, const char* name, size_t name_l
 
 const char* _chttpx_allowed_origin(chttpx_serv_t* server, const char* req_origin);
 uint64_t _chttpx_etag_hash(const unsigned char* body, size_t body_size);
+/* Reuse the wire buffer across requests. Owned bodies can travel as a second
+ * segment, while borrowed bytes must be copied before request cleanup. */
+typedef struct
+{
+    char* data;
+    size_t size;
+    size_t capacity;
+
+    const unsigned char* body;
+    size_t body_size;
+    FILE* file;
+    uint64_t remaining;
+
+    bool keep_alive;
+    bool standalone;
+} chttpx_output_t;
+
+int _chttpx_serve_http1(chttpx_serv_t* server, chttpx_socket_t fd, void* tls, char* headers, size_t size,
+                         unsigned char* body, size_t body_size, FILE* stream, size_t length,
+                         const chttpx_stream_transport_t* transport, chttpx_output_t* output,
+                         const char* ip, char* upload_path);
+
 typedef int (*chttpx_submit_fn)(chttpx_request_t*, chttpx_response_t*);
-int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_size, char* upload_path, chttpx_submit_fn submit, char** output, size_t* output_size);
+int _chttpx_execute_request(chttpx_request_t* req, char* headers, size_t header_size, char* upload_path, chttpx_submit_fn submit, chttpx_output_t* output);
 int _chttpx_execute_http1(chttpx_serv_t* server, chttpx_socket_t fd, void* tls, char* headers, size_t size,
                          unsigned char* body, size_t body_size, FILE* stream, size_t length,
                          const chttpx_stream_transport_t* transport, char** output, size_t* output_size, const char* ip, char* upload_path);

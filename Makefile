@@ -37,6 +37,8 @@ PKGDIR ?= /pkg/usr/local
 DEP_LDFLAGS = $(if $(strip $(CJSON_LIBS)),$(CJSON_LIBS),-lcjson) -lz $(if $(strip $(NGHTTP2_LIBS)),$(NGHTTP2_LIBS),-lnghttp2)
 LIN_LDFLAGS = $(DEP_LDFLAGS) $(TLS_LDFLAGS)
 TEST_TARGET = $(BINDIR)/test_core
+TEST_KEEP_ALIVE_TARGET = $(BINDIR)/test_keep_alive
+TEST_TIMERS_TARGET = $(BINDIR)/test_timers
 TEST_SERVER_TARGET = $(BINDIR)/test_server
 TEST_LARGE_UPLOAD_TARGET = $(BINDIR)/test_large_upload
 TEST_SANITIZE_TARGET = $(BINDIR)/test_core_sanitize
@@ -133,12 +135,22 @@ lib-install: libchttpx.so
 # Linux tests
 # -
 
-test: $(TEST_TARGET) $(TEST_SERVER_TARGET) $(TEST_METRICS_TARGET) $(TEST_WEBSOCKET_TARGET) $(TEST_SSE_TARGET)
+test: $(TEST_TARGET) $(TEST_TIMERS_TARGET) $(TEST_KEEP_ALIVE_TARGET) $(TEST_SERVER_TARGET) $(TEST_METRICS_TARGET) $(TEST_WEBSOCKET_TARGET) $(TEST_SSE_TARGET)
 	$(TEST_TARGET)
+	$(TEST_TIMERS_TARGET)
+	$(TEST_KEEP_ALIVE_TARGET)
 	$(TEST_SERVER_TARGET)
 	$(TEST_METRICS_TARGET)
 	$(TEST_WEBSOCKET_TARGET)
 	$(TEST_SSE_TARGET)
+
+$(TEST_KEEP_ALIVE_TARGET): tests/test_keep_alive.c $(LIN_SRCS)
+	@mkdir -p $(BINDIR)
+	$(CC) $(CFLAGS) -std=gnu11 -g $< $(LIN_SRCS) -o $@ $(LIN_LDFLAGS) -pthread
+
+$(TEST_TIMERS_TARGET): tests/test_timers.c src/cHTTPX_timer.h
+	@mkdir -p $(BINDIR)
+	$(CC) $(CFLAGS) -std=gnu11 -g $< -o $@
 
 $(TEST_TARGET): tests/test_core.c $(LIN_SRCS)
 	@mkdir -p $(BINDIR)
@@ -163,6 +175,8 @@ test-sanitize:
 	ASAN_OPTIONS=detect_leaks=1 $(TEST_SANITIZE_TARGET)
 	$(CC) $(CFLAGS) -std=gnu11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined tests/test_server.c $(LIN_SRCS) -o $(TEST_SERVER_SANITIZE_TARGET) $(LIN_LDFLAGS) -pthread
 	ASAN_OPTIONS=detect_leaks=1 $(TEST_SERVER_SANITIZE_TARGET)
+	$(CC) $(CFLAGS) -std=gnu11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined tests/test_keep_alive.c $(LIN_SRCS) -o $(TEST_KEEP_ALIVE_TARGET)_sanitize $(LIN_LDFLAGS) -pthread
+	ASAN_OPTIONS=detect_leaks=1 $(TEST_KEEP_ALIVE_TARGET)_sanitize
 
 test-tsan:
 	@mkdir -p $(BINDIR)

@@ -1209,10 +1209,11 @@ static int h2_process_request(chttpx_h2_server_t* connection, chttpx_h2_stream_t
         free(req);
         return h2_submit_text_response(connection, stream, status, cHTTPX_CTYPE_TEXT);
     }
-    req->method = strdup(stream->method);
-    req->path = strdup(stream->path);
-    if (!req->method || !req->path)
-        req->_parse_status = cHTTPX_StatusInternalServerError;
+
+    /* The stream stays alive through request cleanup, including query decoding. */
+    req->method = stream->method;
+    req->path = stream->path;
+
     memcpy(req->client_ip, connection->client_ip, sizeof(req->client_ip));
     memcpy(req->protocol, CHTTPX_H2_PROTOCOL, sizeof(CHTTPX_H2_PROTOCOL));
     req->body = stream->body;
@@ -1233,7 +1234,7 @@ static int h2_process_request(chttpx_h2_server_t* connection, chttpx_h2_stream_t
     };
 
     stream->handler_active = true;
-    int result = _chttpx_execute_request(req, NULL, 0, stream->upload_path, h2_submit_response, NULL, NULL);
+    int result = _chttpx_execute_request(req, NULL, 0, stream->upload_path, h2_submit_response, NULL);
     connection->streaming = false;
     h2_release_body(stream);
     stream->handler_active = false;

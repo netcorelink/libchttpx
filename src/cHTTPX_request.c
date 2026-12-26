@@ -31,34 +31,57 @@
 #include <cjson/cJSON.h>
 
 #include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 
 #define CHTTPX_CLEANUP_BLOCK_CAPACITY 32
 #define CHTTPX_CONTEXT_BUCKET_COUNT 32
+#define CHTTPX_POOL_SLOTS 32
+#define CHTTPX_POOL_BLOCKS 4
 
 /** One deferred cleanup callback registered on a request. */
-typedef struct chttpx_cleanup_entry
+typedef struct
 {
     void* resource;
     chttpx_cleanup_fn cleanup_fn;
-    struct chttpx_cleanup_entry* next;
 } chttpx_cleanup_entry_t;
 
-/** Fixed-size pool block for cleanup entries. */
+/** The newest block and its last entry are cleaned up first. */
 typedef struct chttpx_cleanup_block
 {
+    struct chttpx_cleanup_block* next;
     size_t used;
     chttpx_cleanup_entry_t entries[CHTTPX_CLEANUP_BLOCK_CAPACITY];
-    struct chttpx_cleanup_block* next;
 } chttpx_cleanup_block_t;
 
-/** Request-scoped list of deferred cleanup callbacks. */
+/**
+ * Store whole malloc allocations so cHTTPX_Detach can hand the same pointer
+ * to the caller for free(). Only the deferred callback knows its size class.
+ */
+typedef enum
+{
+    POOL_SMALL,
+    POOL_MEDIUM,
+    POOL_CLEANUP,
+    POOL_CLASSES
+} chttpx_pool_class_t;
+
+static const size_t pool_sizes[POOL_CLASSES] = {
+    [POOL_SMALL] = 32,
+    [POOL_MEDIUM] = 128,
+    [POOL_CLEANUP] = sizeof(chttpx_cleanup_block_t),
+};
+
 typedef struct
 {
-    chttpx_cleanup_entry_t* head;
-    chttpx_cleanup_block_t first_block;
-    chttpx_cleanup_block_t* extra_blocks;
-} chttpx_cleanup_state_t;
+    size_t count;
+    void* slots[CHTTPX_POOL_SLOTS];
+} chttpx_pool_bin_t;
+
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static pthread_key_t pool_key;
+static bool pool_ready;
+static _Thread_local chttpx_pool_bin_t* thread_bins;
 
 /** Named context bucket entry in the request hash table. */
 typedef struct chttpx_context_entry
@@ -92,64 +115,75 @@ static uint64_t request_hash_string(const char* value)
     return hash;
 }
 
-/**
- * Return the request cleanup state, creating it on first use when requested.
- *
- * @param req Current request.
- * @param create Non-zero to allocate missing state.
- * @return Cleanup state or NULL.
- */
-static chttpx_cleanup_state_t* cleanup_state(chttpx_request_t* req, int create)
+static void destroy_pool(void* data)
 {
-    if (!req)
-        return NULL;
+    chttpx_pool_bin_t* bins = data;
+    thread_bins = NULL;
 
-    chttpx_cleanup_state_t* state = req->_cleanup_entries;
-    if (!state && create)
-    {
-        state = calloc(1, sizeof(*state));
-        if (!state)
-            return NULL;
-        req->_cleanup_entries = state;
-    }
-    return state;
+    for (size_t i = 0; i < POOL_CLASSES; ++i)
+        while (bins[i].count)
+            free(bins[i].slots[--bins[i].count]);
+
+    free(bins);
 }
 
-/**
- * Allocate one cleanup entry from request-local blocks.
- *
- * Entries are pooled in groups to avoid one heap allocation per deferred
- * resource while preserving cHTTPX_Detach semantics for the resource itself.
- *
- * @param state Cleanup state owned by the request.
- * @return Reusable cleanup entry or NULL on allocation failure.
- */
-/**
- * Cleanup entry alloc.
- *
- * @param state Parameter `state`.
- * @return Pointer or NULL on failure.
- */
-static chttpx_cleanup_entry_t* cleanup_entry_alloc(chttpx_cleanup_state_t* state)
+static void create_pool_key(void)
 {
-    if (!state)
+    pool_ready = pthread_key_create(&pool_key, destroy_pool) == 0;
+}
+
+/* A request may be cleaned up on a different thread. Only the current
+ * thread's cache is touched, and a missing cache falls back to malloc/free. */
+static chttpx_pool_bin_t* pool_bin(chttpx_pool_class_t kind)
+{
+    if (thread_bins)
+        return &thread_bins[kind];
+
+    pthread_once(&pool_once, create_pool_key);
+    if (!pool_ready)
         return NULL;
 
-    if (state->first_block.used < CHTTPX_CLEANUP_BLOCK_CAPACITY)
-        return &state->first_block.entries[state->first_block.used++];
+    chttpx_pool_bin_t* bins = calloc(POOL_CLASSES, sizeof(*bins));
+    if (!bins)
+        return NULL;
 
-    chttpx_cleanup_block_t* block = state->extra_blocks;
-    if (!block || block->used == CHTTPX_CLEANUP_BLOCK_CAPACITY)
+    if (pthread_setspecific(pool_key, bins) != 0)
     {
-        chttpx_cleanup_block_t* created = calloc(1, sizeof(*created));
-        if (!created)
-            return NULL;
-        created->next = state->extra_blocks;
-        state->extra_blocks = created;
-        block = created;
+        free(bins);
+        return NULL;
     }
 
-    return &block->entries[block->used++];
+    thread_bins = bins;
+    return &bins[kind];
+}
+
+static void* pool_take(chttpx_pool_class_t kind)
+{
+    chttpx_pool_bin_t* bin = pool_bin(kind);
+    if (bin && bin->count)
+        return bin->slots[--bin->count];
+
+    return malloc(pool_sizes[kind]);
+}
+
+static void pool_return(chttpx_pool_class_t kind, void* memory)
+{
+    chttpx_pool_bin_t* bin = pool_bin(kind);
+    size_t slots = kind == POOL_CLEANUP ? CHTTPX_POOL_BLOCKS : CHTTPX_POOL_SLOTS;
+    if (bin && bin->count < slots)
+        bin->slots[bin->count++] = memory;
+    else
+        free(memory);
+}
+
+static void release_small(void* memory)
+{
+    pool_return(POOL_SMALL, memory);
+}
+
+static void release_medium(void* memory)
+{
+    pool_return(POOL_MEDIUM, memory);
 }
 
 /**
@@ -175,33 +209,53 @@ static chttpx_context_table_t* context_table(chttpx_request_t* req, int create)
     return table;
 }
 
-/**
- * Allocate zero-initialized memory owned by the current request.
- *
- * @param req Current HTTP request.
- * @param size Number of bytes to allocate.
- * @return Request-owned memory or NULL on failure.
- */
-void* cHTTPX_Alloc(chttpx_request_t* req, size_t size)
+static void* request_memory(chttpx_request_t* req, size_t size, bool zero)
 {
-    if (!req || size == 0)
-        return NULL;
+    void* memory;
+    chttpx_cleanup_fn release;
 
-    void* memory = calloc(1, size);
+    if (size <= pool_sizes[POOL_SMALL])
+    {
+        memory = pool_take(POOL_SMALL);
+        release = release_small;
+    }
+    else if (size <= pool_sizes[POOL_MEDIUM])
+    {
+        memory = pool_take(POOL_MEDIUM);
+        release = release_medium;
+    }
+    else
+    {
+        memory = zero ? calloc(1, size) : malloc(size);
+        release = free;
+    }
+
     if (!memory)
     {
         STDERROR("memory allocation failed: request alloc size=%zu", size);
         return NULL;
     }
 
-    if (cHTTPX_Defer(req, memory, free) != 0)
+    if (cHTTPX_Defer(req, memory, release) != 0)
     {
         STDERROR("request defer registration failed size=%zu", size);
         free(memory);
         return NULL;
     }
 
+    if (zero && size <= pool_sizes[POOL_MEDIUM])
+        memset(memory, 0, size);
+
     return memory;
+}
+
+/** Allocate zero-initialized memory owned by the current request. */
+void* cHTTPX_Alloc(chttpx_request_t* req, size_t size)
+{
+    if (!req || !size)
+        return NULL;
+
+    return request_memory(req, size, true);
 }
 
 /**
@@ -215,12 +269,12 @@ char* cHTTPX_Strdup(chttpx_request_t* req, const char* str)
 {
     if (!req || !str)
         return NULL;
-    char* copy = strdup(str);
-    if (copy && cHTTPX_Defer(req, copy, free) != 0)
-    {
-        free(copy);
-        return NULL;
-    }
+
+    size_t size = strlen(str) + 1;
+    char* copy = request_memory(req, size, false);
+    if (copy)
+        memcpy(copy, str, size);
+
     return copy;
 }
 
@@ -237,18 +291,20 @@ int cHTTPX_Defer(chttpx_request_t* req, void* resource, chttpx_cleanup_fn cleanu
     if (!req || !resource || !cleanup_fn)
         return -1;
 
-    chttpx_cleanup_state_t* state = cleanup_state(req, 1);
-    if (!state)
-        return -1;
+    chttpx_cleanup_block_t* block = req->_cleanup_entries;
+    if (!block || block->used == CHTTPX_CLEANUP_BLOCK_CAPACITY)
+    {
+        block = pool_take(POOL_CLEANUP);
+        if (!block)
+            return -1;
 
-    chttpx_cleanup_entry_t* entry = cleanup_entry_alloc(state);
-    if (!entry)
-        return -1;
+        block->used = 0;
+        block->next = req->_cleanup_entries;
+        req->_cleanup_entries = block;
+    }
 
-    entry->resource = resource;
-    entry->cleanup_fn = cleanup_fn;
-    entry->next = state->head;
-    state->head = entry;
+    block->entries[block->used++] = (chttpx_cleanup_entry_t){resource, cleanup_fn};
+
     return 0;
 }
 
@@ -261,23 +317,22 @@ int cHTTPX_Defer(chttpx_request_t* req, void* resource, chttpx_cleanup_fn cleanu
  */
 void* cHTTPX_Detach(chttpx_request_t* req, void* resource)
 {
-    chttpx_cleanup_state_t* state = cleanup_state(req, 0);
-    if (!state || !resource)
+    if (!req || !resource)
         return NULL;
 
-    chttpx_cleanup_entry_t** current = &state->head;
-    while (*current)
+    for (chttpx_cleanup_block_t* block = req->_cleanup_entries; block; block = block->next)
     {
-        if ((*current)->resource == resource)
+        for (size_t i = block->used; i; --i)
         {
-            chttpx_cleanup_entry_t* detached = *current;
-            *current = detached->next;
-            detached->resource = NULL;
-            detached->cleanup_fn = NULL;
-            detached->next = NULL;
+            chttpx_cleanup_entry_t* entry = &block->entries[i - 1];
+            if (entry->resource != resource)
+                continue;
+
+            entry->resource = NULL;
+            if (i == block->used)
+                --block->used;
             return resource;
         }
-        current = &(*current)->next;
     }
 
     return NULL;
@@ -423,28 +478,19 @@ void cHTTPX_RequestCleanup(chttpx_request_t* req)
         req->context_free = NULL;
     }
 
-    chttpx_cleanup_state_t* state = cleanup_state(req, 0);
-    if (state)
+    while (req->_cleanup_entries)
     {
-        chttpx_cleanup_entry_t* entry = state->head;
-        while (entry)
+        chttpx_cleanup_block_t* block = req->_cleanup_entries;
+        if (!block->used)
         {
-            chttpx_cleanup_entry_t* next = entry->next;
-            if (entry->cleanup_fn && entry->resource)
-                entry->cleanup_fn(entry->resource);
-            entry = next;
+            req->_cleanup_entries = block->next;
+            pool_return(POOL_CLEANUP, block);
+            continue;
         }
 
-        chttpx_cleanup_block_t* block = state->extra_blocks;
-        while (block)
-        {
-            chttpx_cleanup_block_t* next = block->next;
-            free(block);
-            block = next;
-        }
-
-        free(state);
-        req->_cleanup_entries = NULL;
+        chttpx_cleanup_entry_t entry = block->entries[--block->used];
+        if (entry.resource)
+            entry.cleanup_fn(entry.resource);
     }
 }
 

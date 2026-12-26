@@ -27,9 +27,9 @@ struct chttpx_event_loop
  */
 static uint32_t native_events(uint32_t events)
 {
-    uint32_t value = EPOLLRDHUP;
+    uint32_t value = 0;
     if (events & CHTTPX_EVENT_READ)
-        value |= EPOLLIN;
+        value |= EPOLLIN | EPOLLRDHUP;
     if (events & CHTTPX_EVENT_WRITE)
         value |= EPOLLOUT;
     return value;

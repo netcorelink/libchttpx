@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -63,6 +64,105 @@ static void test_request_lifecycle(void)
 
     cHTTPX_RequestCleanup(&req);
     assert(cleanup_calls == 5);
+}
+
+/** Repeated allocations must be zeroed, including after reusing string storage. */
+static void test_request_memory_pool(void)
+{
+    chttpx_request_t req = {0};
+    const size_t sizes[] = {1, 32, 33, 128, 129};
+    char source[129];
+
+    assert(!cHTTPX_Alloc(&req, 0));
+    for (size_t i = 0; i < CHTTPX_ARRAY_LEN(sizes); ++i)
+    {
+        size_t size = sizes[i];
+        memset(source, 'x', size - 1);
+        source[size - 1] = '\0';
+
+        /* Fill the cache and exercise the uncached overflow path too. */
+        for (size_t j = 0; j < 48; ++j)
+        {
+            char* text = cHTTPX_Strdup(&req, source);
+            assert(text && !strcmp(text, source));
+        }
+        cHTTPX_RequestCleanup(&req);
+
+        unsigned char* bytes = cHTTPX_Alloc(&req, size);
+        assert(bytes);
+        for (size_t j = 0; j < size; ++j)
+            assert(bytes[j] == 0);
+
+        char* text = cHTTPX_Strdup(&req, source);
+        assert(text && cHTTPX_Detach(&req, text) == text);
+        assert(cHTTPX_Detach(&req, bytes) == bytes);
+        assert(!cHTTPX_Detach(&req, bytes));
+        cHTTPX_RequestCleanup(&req);
+
+        assert(!strcmp(text, source));
+        free(text);
+        free(bytes);
+    }
+}
+
+static void record_cleanup(void* resource)
+{
+    *(int*)resource = ++cleanup_calls;
+}
+
+/** Skip detached callbacks at block boundaries and preserve LIFO order. */
+static void test_cleanup_order(void)
+{
+    chttpx_request_t req = {0};
+    int order[320] = {0};
+    cleanup_calls = 0;
+
+    for (size_t i = 0; i < CHTTPX_ARRAY_LEN(order); ++i)
+        assert(cHTTPX_Defer(&req, &order[i], record_cleanup) == 0);
+
+    assert(cHTTPX_Detach(&req, &order[31]) == &order[31]);
+    assert(cHTTPX_Detach(&req, &order[32]) == &order[32]);
+    assert(cHTTPX_Detach(&req, &order[319]) == &order[319]);
+    assert(cHTTPX_Defer(&req, &order[319], record_cleanup) == 0);
+    cHTTPX_RequestCleanup(&req);
+    cHTTPX_RequestCleanup(&req);
+
+    int expected = 0;
+    for (size_t i = CHTTPX_ARRAY_LEN(order); i-- > 0;)
+    {
+        if (i == 31 || i == 32)
+            assert(order[i] == 0);
+        else
+        {
+            ++expected;
+            assert(order[i] == expected);
+        }
+    }
+
+    assert(cleanup_calls == expected);
+}
+
+static void* allocate_on_worker(void* request)
+{
+    chttpx_request_t* req = request;
+    for (int i = 0; i < 8; ++i)
+        assert(cHTTPX_Alloc(req, 32));
+    cHTTPX_RequestCleanup(req);
+
+    return cHTTPX_Strdup(req, "still in use");
+}
+
+/** Thread exit frees only cached memory, never a request still in use. */
+static void test_request_thread_exit(void)
+{
+    chttpx_request_t req = {0};
+    pthread_t thread;
+    void* text = NULL;
+
+    assert(pthread_create(&thread, NULL, allocate_on_worker, &req) == 0);
+    assert(pthread_join(thread, &text) == 0);
+    assert(text && !strcmp(text, "still in use"));
+    cHTTPX_RequestCleanup(&req);
 }
 
 /** Stresses context and defer registries beyond initial hash capacity. */
@@ -511,6 +611,9 @@ int main(void)
     test_failed_request_closes_stream();
     test_many_form_values();
     test_request_lifecycle();
+    test_request_memory_pool();
+    test_cleanup_order();
+    test_request_thread_exit();
     test_request_internal_indexes();
     test_typed_values();
     test_bind_and_json();
