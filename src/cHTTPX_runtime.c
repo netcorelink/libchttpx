@@ -99,7 +99,7 @@ typedef struct chttpx_connection
     size_t write_offset;
 
     int worker_result;
-    uint32_t write_wait;
+    uint32_t h2_write_wait;
     uint64_t last_activity_ms;
     chttpx_timer_t timer;
     struct chttpx_connection* previous;
@@ -268,7 +268,8 @@ static chttpx_connection_t* completion_take_all(chttpx_runtime_t* runtime)
 static void run_http2_job(chttpx_connection_t* connection)
 {
     chttpx_output_t* output = &connection->output;
-    connection->write_wait = 0;
+    connection->write_offset = 0;
+    connection->h2_write_wait = 0;
     connection->worker_result = _chttpx_http2_step(
         &connection->session, connection->server, connection->fd, connection->tls_session,
         connection->client_ip, output->data, &output->size);
@@ -285,9 +286,9 @@ static void run_http2_job(chttpx_connection_t* connection)
     if (sent > 0)
         connection->write_offset = (size_t)sent;
     else if (sent == CHTTPX_IO_WANT_WRITE)
-        connection->write_wait = CHTTPX_EVENT_WRITE;
+        connection->h2_write_wait = CHTTPX_EVENT_WRITE;
     else if (sent == CHTTPX_IO_WANT_READ)
-        connection->write_wait = CHTTPX_EVENT_READ;
+        connection->h2_write_wait = CHTTPX_EVENT_READ;
     else
     {
         if (sent == cHTTPX_ERR_TLS)
@@ -889,7 +890,6 @@ static int connection_submit(chttpx_runtime_t* runtime, chttpx_connection_t* con
 
     connection_watch(connection, 0);
     connection->state = CHTTPX_CONN_PROCESSING;
-    connection->write_offset = 0;
     if (!_chttpx_worker_submit(runtime->worker_pool, connection))
     {
         connection_close(runtime, connection);
@@ -1353,6 +1353,27 @@ static int connection_write_ready(chttpx_runtime_t* runtime, chttpx_connection_t
     return 0;
 }
 
+/* The HTTP/2 worker may have sent none, some or all of the current batch.
+ * Keep its cursor and its socket interest separate from the session result. */
+static void complete_http2_job(chttpx_runtime_t* runtime, chttpx_connection_t* connection)
+{
+    int result = connection->worker_result;
+    bool ready = result == cHTTPX_OK || result == CHTTPX_H2_RESCHEDULE || result == CHTTPX_IO_WANT_READ;
+    if (!ready || runtime_is_stopping(runtime))
+    {
+        connection_close(runtime, connection);
+        return;
+    }
+
+    connection->state = CHTTPX_CONN_WRITING;
+    connection_touch(connection);
+
+    if (!connection->h2_write_wait)
+        connection_write_ready(runtime, connection);
+    else if (connection_watch(connection, connection->h2_write_wait) != 0)
+        connection_close(runtime, connection);
+}
+
 /**
  * Apply worker results and close finished connections.
  *
@@ -1366,24 +1387,17 @@ static void drain_completions(chttpx_runtime_t* runtime)
         chttpx_connection_t* next = connection->completion_next;
         connection->completion_next = NULL;
 
-        int result = connection->worker_result;
-        bool ready = result == cHTTPX_OK;
         if (connection->http2)
-            ready = ready || result == CHTTPX_H2_RESCHEDULE || result == CHTTPX_IO_WANT_READ;
-        else
-            ready = ready && connection->output.data && connection->output.size != SIZE_MAX;
-
-        if (!ready || runtime_is_stopping(runtime))
+            complete_http2_job(runtime, connection);
+        else if (connection->worker_result != cHTTPX_OK || !connection->output.data ||
+                 connection->output.size == SIZE_MAX || runtime_is_stopping(runtime))
             connection_close(runtime, connection);
         else
         {
             connection->state = CHTTPX_CONN_WRITING;
+            connection->write_offset = 0;
             connection_touch(connection);
-
-            if (!connection->write_wait)
-                connection_write_ready(runtime, connection);
-            else if (connection_watch(connection, connection->write_wait) != 0)
-                connection_close(runtime, connection);
+            connection_write_ready(runtime, connection);
         }
 
         connection = next;
