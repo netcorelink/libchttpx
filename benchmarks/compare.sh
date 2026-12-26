@@ -3,6 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
+rounds=${BENCH_ROUNDS:-5}
+if [[ ! $rounds =~ ^[1-9][0-9]{0,2}$ ]]; then
+    echo 'BENCH_ROUNDS must be an integer from 1 to 999.' >&2
+    exit 1
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 base=${BENCH_BASE:-}
@@ -27,12 +33,14 @@ build "$base" main
 build "$root" branch
 
 echo 'round,revision,mode,case,samples,mean_ns,p50_ns,p95_ns,p99_ns,allocs,bytes'
-for i in 1 2 3 4 5; do
+for ((i = 1; i <= rounds; ++i)); do
     order=(main branch)
     if ((i % 2 == 0)); then order=(branch main); fi
     for rev in "${order[@]}"; do
         echo "Round $i $rev" >&2
-        env -u BENCH_NODELAY timeout 90 "$tmp/$rev" | sed "s/^/$i,$rev,default,/"
+        if [[ -z ${BENCH_TCP_ONLY:-} ]]; then
+            env -u BENCH_NODELAY timeout 90 "$tmp/$rev" | sed "s/^/$i,$rev,default,/"
+        fi
         BENCH_NODELAY=1 timeout 90 "$tmp/$rev" | sed "s/^/$i,$rev,control,/"
     done
 done

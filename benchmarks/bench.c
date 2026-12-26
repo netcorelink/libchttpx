@@ -297,6 +297,15 @@ int main(void) {
     fprintf(stderr,"request=%zu response=%zu stream=%zu headers=%zu\n",sizeof(chttpx_request_t),
        sizeof(chttpx_response_t),sizeof(chttpx_h2_stream_t),sizeof(((chttpx_request_t*)0)->headers));
     assert(cHTTPX_AppStart(&app)==0);
+    /* Short alternating pairs isolate the TCP path from the in-process tests. */
+    if (getenv("BENCH_TCP_ONLY"))
+    {
+        http2("tcp", 1, 1);
+        http2("tcp8", 8, 1);
+        cHTTPX_AppShutdown(&app);
+        return 0;
+    }
+
     if(control) {
         check_headers();
         core("json",1,json,"");
