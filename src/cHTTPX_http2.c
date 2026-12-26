@@ -1495,9 +1495,9 @@ static int h2_receive(chttpx_h2_server_t* connection, const unsigned char* input
     return h2_process_ready(connection) == 0 ? cHTTPX_OK : cHTTPX_ERR_PROTOCOL;
 }
 
-/* The event loop owns the socket. Each job consumes a bounded input batch
- * and reuses the same storage for serialized frames. No other thread touches
- * nghttp2 while the job runs. A full buffer suspends the nghttp2 producer. */
+/* Each job has exclusive access to the session. It consumes a bounded input
+ * batch and reuses the same storage for serialized frames. A full buffer
+ * suspends the nghttp2 producer until the event loop drains the batch. */
 int _chttpx_http2_step(chttpx_h2_server_t** state, chttpx_serv_t* server, chttpx_socket_t fd, void* tls, const char* ip,
                        char* buffer, size_t* size)
 {

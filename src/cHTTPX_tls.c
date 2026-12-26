@@ -612,6 +612,9 @@ int _chttpx_io_send_nonblocking(chttpx_socket_t fd, void* tls_session, const voi
 #ifdef CHTTPX_ENABLE_TLS
     if (tls_session)
     {
+        /* A handler on this thread may have left unrelated OpenSSL errors.
+         * SSL_get_error must classify only this write, including WANT_READ. */
+        ERR_clear_error();
         int result = SSL_write((SSL*)tls_session, data, (int)wanted);
         if (result > 0)
             return result;

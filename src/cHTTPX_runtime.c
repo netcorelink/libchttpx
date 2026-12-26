@@ -99,6 +99,7 @@ typedef struct chttpx_connection
     size_t write_offset;
 
     int worker_result;
+    uint32_t write_wait;
     uint64_t last_activity_ms;
     chttpx_timer_t timer;
     struct chttpx_connection* previous;
@@ -264,6 +265,37 @@ static chttpx_connection_t* completion_take_all(chttpx_runtime_t* runtime)
     return list;
 }
 
+static void run_http2_job(chttpx_connection_t* connection)
+{
+    chttpx_output_t* output = &connection->output;
+    connection->write_wait = 0;
+    connection->worker_result = _chttpx_http2_step(
+        &connection->session, connection->server, connection->fd, connection->tls_session,
+        connection->client_ip, output->data, &output->size);
+
+    if (connection->worker_result != CHTTPX_IO_WANT_READ || !output->size ||
+        runtime_is_stopping(connection->runtime))
+        return;
+
+    /* The socket is unwatched until completion_push hands it back to the loop.
+     * Try once while the serialized frames are hot. Only the loop may wait or
+     * retry, using the same buffer and offset even on a TLS WANT_READ. */
+    int sent = _chttpx_io_send_nonblocking(connection->fd, connection->tls_session,
+                                           output->data, output->size);
+    if (sent > 0)
+        connection->write_offset = (size_t)sent;
+    else if (sent == CHTTPX_IO_WANT_WRITE)
+        connection->write_wait = CHTTPX_EVENT_WRITE;
+    else if (sent == CHTTPX_IO_WANT_READ)
+        connection->write_wait = CHTTPX_EVENT_READ;
+    else
+    {
+        if (sent == cHTTPX_ERR_TLS)
+            _chttpx_tls_log_error(connection->server, "-", "TLS response write failed");
+        connection->worker_result = cHTTPX_ERR_IO;
+    }
+}
+
 /**
  * Worker pool entry point that runs one connection job.
  *
@@ -278,9 +310,7 @@ static void runtime_worker_execute(void* job, void* context)
     if (runtime_is_stopping(runtime))
         connection->worker_result = cHTTPX_ERR_STATE;
     else if (connection->http2)
-        connection->worker_result = _chttpx_http2_step(&connection->session, connection->server, connection->fd,
-                                                        connection->tls_session, connection->client_ip,
-                                                        connection->output.data, &connection->output.size);
+        run_http2_job(connection);
     else if (connection->output.file)
         connection->worker_result = read_file_chunk(&connection->output);
     else
@@ -859,6 +889,7 @@ static int connection_submit(chttpx_runtime_t* runtime, chttpx_connection_t* con
 
     connection_watch(connection, 0);
     connection->state = CHTTPX_CONN_PROCESSING;
+    connection->write_offset = 0;
     if (!_chttpx_worker_submit(runtime->worker_pool, connection))
     {
         connection_close(runtime, connection);
@@ -1347,9 +1378,12 @@ static void drain_completions(chttpx_runtime_t* runtime)
         else
         {
             connection->state = CHTTPX_CONN_WRITING;
-            connection->write_offset = 0;
             connection_touch(connection);
-            connection_write_ready(runtime, connection);
+
+            if (!connection->write_wait)
+                connection_write_ready(runtime, connection);
+            else if (connection_watch(connection, connection->write_wait) != 0)
+                connection_close(runtime, connection);
         }
 
         connection = next;

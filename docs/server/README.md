@@ -148,7 +148,7 @@ Trigger shutdown from an appropriate control thread for SIGINT/SIGTERM. Avoid co
 
 ## Event-driven runtime and worker pool
 
-The event loop performs nonblocking socket reads and writes for ordinary HTTP/2 requests. A pool of 32 workers decodes incoming data, runs handlers and serializes bounded batches of response frames. Idle connections and sockets waiting for write readiness release the worker. Only one worker at a time processes a given HTTP/2 session.
+The event loop reads HTTP/2 data and dispatches it to a pool of 32 workers. A worker decodes the data, runs handlers and serializes a bounded batch of response frames. When the session is ready for more input, the worker makes one nonblocking attempt to send the pending frames. The event loop sends any remaining bytes and handles socket readiness. Idle connections and sockets waiting for write readiness release the worker. Only one thread at a time processes a given HTTP/2 session.
 
 Synchronous handlers, including long-running SSE writers, occupy a worker until they return. The `max_clients` setting limits connections.
 
