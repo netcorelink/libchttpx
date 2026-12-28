@@ -1,4 +1,14 @@
-- Unreleased
+- libchttpx v1.12.0
+
+HTTP/1.1 connections now support keep-alive for up to 1,000 requests and
+process pipelined requests in order. The runtime reuses small allocations,
+tracks socket deadlines with a timer wheel and streams file responses in chunks.
+
+HTTP/2 workers can send ready frames with one nonblocking write. The event
+loop resumes partial writes and handles socket readiness. The public API
+is unchanged.
+
+- Earlier changes
 
 Added self-contained macOS release packages with bundled cJSON, nghttp2 and
 OpenSSL (`libchttpx-macos-10.15-x86_64` and `libchttpx-macos-11-arm64`). The

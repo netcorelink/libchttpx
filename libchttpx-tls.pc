@@ -4,7 +4,7 @@ includedir=${prefix}/include
 
 Name: libchttpx
 Description: libchttpx with optional native OpenSSL TLS/HTTPS transport enabled.
-Version: 1.4.1
+Version: 1.12.0
 Libs: -L${libdir} -lchttpx
 Libs.private: -lssl -lcrypto -lz
 Requires.private: openssl
