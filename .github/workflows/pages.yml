@@ -63,7 +63,7 @@ jobs:
           cp -a .package-repository/apt docs/site/apt
 
       - name: Configure Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Upload site
         uses: actions/upload-pages-artifact@v3
