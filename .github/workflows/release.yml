@@ -192,8 +192,8 @@ jobs:
     needs: decide
     if: needs.decide.outputs.should_release == 'true'
     # The build script sets -arch and the deployment target per variant.
-    # Both builds can run on Intel when the hosted ARM pool is saturated.
-    runs-on: macos-15-intel
+    # Build both architectures on Apple Silicon and verify each library with lipo.
+    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
