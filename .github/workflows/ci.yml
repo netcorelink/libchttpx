@@ -92,7 +92,7 @@ jobs:
   build-macos:
     name: Build and test (macOS)
     needs: [style, static-analysis]
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -101,8 +101,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/build-macos-package.sh 10.15-x86_64 --ci-deps
-          prefix="$GITHUB_WORKSPACE/.macos-build/10.15-x86_64/prefix"
+          bash scripts/build-macos-package.sh 11-arm64 --ci-deps
+          prefix="$GITHUB_WORKSPACE/.macos-build/11-arm64/prefix"
           echo "CPATH=$prefix/include" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=$prefix/lib" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
